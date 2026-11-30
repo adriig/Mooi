@@ -48,6 +48,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mappi
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypedDict, runtime_checkable
 from uuid import UUID, uuid4
@@ -300,8 +301,57 @@ def session_configuration(model: str, effort: str | None) -> AgentEvent:
     return {"type": "session.configuration", "data": {"model": model, "effort": effort}}
 
 
-def agent_error(message: str) -> AgentEvent:
-    return {"type": "error", "data": {"message": message}}
+QUOTA_EXHAUSTED = "quota_exhausted"
+
+
+def agent_error(message: str, *, code: str | None = None, resets_at: float | None = None) -> AgentEvent:
+    """`code` is the adapter's structured classification of the provider error; consumers (the factory)
+    react to it, never to the message wording. `resetsAt` (epoch seconds) when the provider says it."""
+    data: dict[str, Any] = {"message": message}
+    if code:
+        data["code"] = code
+    if resets_at is not None:
+        data["resetsAt"] = resets_at
+    return {"type": "error", "data": data}
+
+
+def quota_error(message: str, resets_at: float | None = None) -> AgentEvent:
+    """The provider refused the turn because the account ran out of quota (not a transient 429)."""
+    return agent_error(message, code=QUOTA_EXHAUSTED, resets_at=resets_at)
+
+
+def _epoch(value: Any) -> float | None:
+    """A provider reset instant as epoch seconds: a number (seconds or milliseconds) or an ISO string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) / 1000 if value > 1e11 else float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+class _ClaudeRejection:
+    """Claude's own quota signal: a `rate_limit_event` whose window is `rejected` (and whose overage,
+    when offered, is not allowed either). A later `rate_limit` error is quota only while it stands;
+    any other 429 is transient and Claude Code retries it itself."""
+
+    def __init__(self) -> None:
+        self.rejected = False
+        self.resets_at: float | None = None
+
+    def update(self, status: Any, overage_status: Any, resets_at: Any) -> None:
+        if status == "rejected" and overage_status not in ("allowed", "allowed_warning"):
+            self.rejected, self.resets_at = True, _epoch(resets_at)
+        elif status in ("allowed", "allowed_warning"):
+            self.rejected, self.resets_at = False, None
+
+    def error(self, error: Any) -> AgentEvent:
+        message = f"Provider error: {error}"
+        return quota_error(message, self.resets_at) if error == "rate_limit" and self.rejected else agent_error(message)
 
 
 @dataclass(frozen=True)
@@ -780,6 +830,7 @@ class ClaudeAgentRuntime:
         self._context_window: int | None = None
         self._quota_reported_at = 0.0
         self._last_quota = None
+        self._rejection = _ClaudeRejection()
         self._interrupted = False
         self._turn_active = False
         self._awaiting_first_event_at: float | None = None
@@ -1335,6 +1386,7 @@ class ClaudeAgentRuntime:
         elif isinstance(message, RateLimitEvent):
             info = message.rate_limit_info
             self._quota_reported_at = time.time()
+            self._rejection.update(info.status, info.overage_status, info.resets_at)
             from mic_sessions.shared import claude_usage
             await claude_usage.remember(self._credential.connection_id, self._credential.token,
                                   info.rate_limit_type, {
@@ -1475,7 +1527,7 @@ class ClaudeAgentRuntime:
         self._assistant_block_offsets[block_key] = first_index + len(message.content)
         self._stream_message_id = None
         if message.error:
-            await self._publish(agent_error(f"Provider error: {message.error}"))
+            await self._publish(self._rejection.error(message.error))
 
     async def _on_user_message(self, message: Any) -> None:
         content = message.content
@@ -1657,6 +1709,7 @@ class ClaudeCliAgentRuntime:
         self._context_model: str | None = None
         self._context_window: int | None = None
         self._last_quota = None
+        self._rejection = _ClaudeRejection()
         self._interrupted = False
         self._turn_active = False
         self._awaiting_first_event_at: float | None = None
@@ -2125,6 +2178,7 @@ class ClaudeCliAgentRuntime:
         reported_at = time.time()
         utilization = info.get("utilization")
         window_type = info.get("rateLimitType")
+        self._rejection.update(info.get("status"), info.get("overageStatus"), info.get("resetsAt"))
         await claude_usage.remember(self._credential.connection_id, self._credential.token, window_type, {
             # A rejected window is exhausted even when the CLI omits its utilization.
             "percent": utilization * 100 if isinstance(utilization, (int, float))
@@ -2231,7 +2285,7 @@ class ClaudeCliAgentRuntime:
         self._assistant_block_offsets[block_key] = first_index + len(content)
         self._stream_message_id = None
         if error:
-            await self._publish(agent_error(f"Provider error: {error}"))
+            await self._publish(self._rejection.error(error))
 
     async def _on_user_message(self, message: dict[str, Any]) -> None:
         content = (message.get("message") or {}).get("content")
@@ -2333,6 +2387,15 @@ def _codex_file_steps(item: dict[str, Any]) -> list[tuple[str, str, dict[str, An
                       {"file_path": kind.get("move_path") or path, "operation": operation,
                        "diff": change.get("diff") or ""}))
     return steps
+
+
+def _codex_usage_limit(error: Any) -> AgentEvent | None:
+    """Codex's structured `codexErrorInfo` tells the plan's usage limit (`usageLimitExceeded`) apart from a
+    transient `rateLimitExceeded`; only the former is a quota signal. The reset comes from the account's
+    rate-limit windows, which the runtime reports as `session.usage`."""
+    if isinstance(error, Mapping) and error.get("codexErrorInfo") == "usageLimitExceeded":
+        return quota_error("Codex reports that this account reached its usage limit.")
+    return None
 
 
 class CodexAgentRuntime:
@@ -2716,7 +2779,10 @@ class CodexAgentRuntime:
                     status = payload["turn"]["status"]
                     terminal = "completed" if status == "completed" else "interrupted" if status == "interrupted" else "error"
                     if terminal == "error":
-                        await self._publish(agent_error("Codex could not complete the turn. Check your account and selected model."))
+                        turn = payload.get("turn")
+                        await self._publish(_codex_usage_limit(turn.get("error") if isinstance(turn, dict) else None)
+                                            or agent_error("Codex could not complete the turn. "
+                                                           "Check your account and selected model."))
                 elif method == "thread/tokenUsage/updated":
                     tokens = payload.get("tokenUsage") or {}
                     usage = tokens.get("last")
@@ -2800,7 +2866,8 @@ class CodexAgentRuntime:
                                                    or item.get("exitCode") not in (None, 0),
                                                    _result_summary(item.get("aggregatedOutput") or item)))
         elif method == "error" and not payload.get("willRetry"):
-            await self._publish(agent_error("Codex reported an error. Retry or reconnect your account."))
+            await self._publish(_codex_usage_limit(payload.get("error")) or agent_error(
+                "Codex reported an error. Retry or reconnect your account."))
 
     async def _collab_item(self, item, done):
         """Codex delegation. A `spawnAgent` call becomes the delegation itself, outliving its call
@@ -3016,11 +3083,27 @@ def _antigravity_reason(text: str) -> str | None:
     lowered = text.lower()
     if any(word in lowered for word in ("authentication", "unauthenticated", "log in", "login", "sign in", "401")):
         return "Antigravity needs the account to sign in with Google again. Reconnect it in your agent accounts."
-    if any(word in lowered for word in ("quota", "resource_exhausted", "rate limit", "429", "usage limit")):
+    if _antigravity_limited(text):
         return "Antigravity reports that this account reached its usage limit. Try again later or switch model."
     if "model" in lowered and any(word in lowered for word in ("unknown", "not available", "has no", "conflicts")):
         return "The selected Antigravity model or effort is not available for this account. Choose another one."
     return None
+
+
+def _antigravity_limited(text: str) -> bool:
+    """agy's wording of a refusal for limits: an exhausted quota or a transient rate limit alike."""
+    lowered = text.lower()
+    return any(word in lowered for word in ("quota", "resource_exhausted", "rate limit", "429", "usage limit"))
+
+
+def _antigravity_exhausted(quota: Mapping[str, Any]) -> tuple[bool, float | None]:
+    """Whether agy's own `/usage` buckets of the selected model's family are spent, and when the
+    earliest spent one resets: the structured evidence that tells quota from a transient 429."""
+    spent = [window for name, window in quota.items() if name in ("five_hour", "seven_day")
+             and isinstance(window, Mapping) and isinstance(window.get("percent"), (int, float))
+             and window["percent"] >= 100]
+    resets = [reset for window in spent if (reset := _epoch(window.get("resetsAt"))) is not None]
+    return bool(spent), min(resets, default=None)
 
 
 def _antigravity_message(text: str) -> str:
@@ -3794,10 +3877,31 @@ class AntigravityCliAgentRuntime:
         failed = result.get("status") != "SUCCESS"
         await self._poll_transcripts()
         if failed and not interrupted:
-            await self._publish(agent_error(_antigravity_message(str(result.get("error") or ""))))
+            detail = str(result.get("error") or "")
+            await self._publish(await self._failure_event(detail))
         await self._finish_turn("interrupted" if interrupted else "error" if failed else "completed",
                                 subtype=None if not failed or interrupted else str(result.get("status") or "") or None,
                                 usage=usage)
+
+    async def _failure_event(self, detail: str) -> AgentEvent:
+        """A limit refusal is a quota signal only when a fresh `/usage` reading shows the model's
+        buckets spent; otherwise it is a transient rate limit and the turn simply failed."""
+        message = _antigravity_message(detail)
+        home = self._home
+        if not _antigravity_limited(detail) or home is None or self._closing:
+            return agent_error(message)
+        try:
+            quota = await antigravity.usage(self._binary(), home, key=self._credential.connection_id,
+                                            model=self._config.model, refresh=True, timeout=20,
+                                            env=antigravity.environment(home, self._environment))
+        except antigravity.AntigravityError:
+            quota = {}
+        if quota:
+            self._last_quota = {name: {key: value for key, value in window.items() if key != "updatedAt"}
+                                for name, window in quota.items() if isinstance(window, dict)}
+            await self._emit("session.usage", {"quota": quota})
+        exhausted, resets_at = _antigravity_exhausted(quota)
+        return quota_error(message, resets_at) if exhausted else agent_error(message)
 
     async def _finish_turn(self, terminal: str, *, subtype: str | None = None,
                            usage: dict[str, Any] | None = None) -> None:
@@ -4130,6 +4234,7 @@ class OpenCodeAcpAgentRuntime:
         self._interrupted = False
         self._sent_instructions = False
         self._provider_error: str | None = None
+        self._provider_error_data: Mapping[str, Any] | None = None
         self._recovery_lock = asyncio.Lock()
 
     async def _publish(self, event: AgentEvent) -> None:
@@ -4209,6 +4314,7 @@ class OpenCodeAcpAgentRuntime:
             prompt.append({"type": "text", "text": content})
         self._interrupted = False
         self._provider_error = None
+        self._provider_error_data = None
         self._task = asyncio.create_task(self._run(self._require_acp(), prompt))
         await asyncio.sleep(0)
 
@@ -4235,13 +4341,13 @@ class OpenCodeAcpAgentRuntime:
                 recovering = True
             else:
                 detail = ": ".join(part for part in (error.detail, self._provider_error) if part)
-                await self._publish(agent_error(_opencode_failure(
-                    opencode.OpenCodeError(error.cause, detail, error.code))))
+                await self._publish(self._failure_event(
+                    opencode.OpenCodeError(error.cause, detail, error.code), error.data))
         except Exception as error:
             LOG.exception("The OpenCode turn failed")
             failure = (opencode.OpenCodeError("the OpenCode turn failed", self._provider_error)
                        if self._provider_error else error)
-            await self._publish(agent_error(_opencode_failure(failure)))
+            await self._publish(self._failure_event(failure))
         finally:
             await self._stream.close()
             for identity in list(self._open_tools):
@@ -4252,6 +4358,12 @@ class OpenCodeAcpAgentRuntime:
                                                 duration_ms=int((time.monotonic() - started) * 1000), usage=usage))
         if recovering:
             await self._recover_stream(acp.failure or RuntimeError("the OpenCode agent process exited"))
+
+    def _failure_event(self, failure: BaseException, data: Any = None) -> AgentEvent:
+        """A failed turn is a quota signal only when the provider's structured error says so."""
+        exhausted, resets_at = opencode.quota_refusal(data, self._provider_error_data)
+        message = _opencode_failure(failure)
+        return quota_error(message, resets_at) if exhausted else agent_error(message)
 
     async def _on_update(self, params: dict[str, Any]) -> None:
         if self._loading or params.get("sessionId") != self._session_id:
@@ -4290,6 +4402,7 @@ class OpenCodeAcpAgentRuntime:
             provider_error = retry.get("error") if isinstance(retry, Mapping) else None
             if isinstance(provider_error, Mapping):
                 self._provider_error = json.dumps(provider_error, ensure_ascii=False, separators=(",", ":"))
+                self._provider_error_data = provider_error
 
     async def _on_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method != "session/request_permission":

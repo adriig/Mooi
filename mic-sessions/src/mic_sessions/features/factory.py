@@ -67,7 +67,14 @@ from mic_sessions.features.sessions import (
     get_registry,
 )
 from mic_sessions.shared import mooi, workspaces
-from mic_sessions.shared.agents import PROVIDERS, STATUS_FAILED, STATUS_READY, STATUS_WAITING, STATUS_WORKING
+from mic_sessions.shared.agents import (
+    PROVIDERS,
+    QUOTA_EXHAUSTED,
+    STATUS_FAILED,
+    STATUS_READY,
+    STATUS_WAITING,
+    STATUS_WORKING,
+)
 from mic_sessions.shared.auth import Caller, current_caller
 from mic_sessions.shared.env import get_settings
 from mic_sessions.shared.web import ApiException
@@ -1626,6 +1633,13 @@ _LAUNCH_QUOTA_TTL = 300
 _launch_quota_cache: dict[str, tuple[float, Json | None]] = {}
 _quota_wakeup: asyncio.TimerHandle | None = None
 _QUOTA_WAIT = "Esperando cuota"
+# The durable wait: a concrete instant, the account, and the retry number when no reset was known.
+_QUOTA_REASON = re.compile(r"Esperando cuota hasta (\S+) \(cuenta ([^);]+)(?:; reintento (\d+))?\)")
+# A refusal without a known reset retries the account after 5, 10, 20, 40 and then every 60 minutes.
+_QUOTA_RETRY_FIRST = 300
+_QUOTA_RETRY_MAX = 3600
+# Consecutive quota refusals without a reset per account; a completed turn on it clears the count.
+_quota_retries: dict[str, int] = {}
 
 
 def _reset_at(value: Any) -> float | None:
@@ -1648,6 +1662,24 @@ def _schedule_quota(reset: float | None) -> None:
         _quota_wakeup = loop.call_at(when, wake)
 
 
+def _quota_retry_delay(retry: int) -> float:
+    return float(min(_QUOTA_RETRY_MAX, _QUOTA_RETRY_FIRST * 2 ** max(0, retry - 1)))
+
+
+def _quota_reason(until: float, connection_id: str, retry: int | None = None) -> str:
+    """The durable wait the runner reads back after restarts (`_QUOTA_REASON`); boards show its time."""
+    instant = datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds")
+    return f"{_QUOTA_WAIT} hasta {instant} (cuenta {connection_id}{f'; reintento {retry}' if retry else ''})"
+
+
+def _next_quota_retry(connection_id: str) -> int:
+    retry = _quota_retries.pop(connection_id, 0) + 1
+    _quota_retries[connection_id] = retry
+    while len(_quota_retries) > 1024:
+        _quota_retries.pop(next(iter(_quota_retries)))
+    return retry
+
+
 def _session_quota_windows(session: Session) -> Json:
     """Adapters expose the selected model's generic windows; Claude also has family windows."""
     model = (session.config.model or "").lower()
@@ -1663,18 +1695,27 @@ def _quota_exhausted(session: Session) -> bool:
                for value in _session_quota_windows(session).values())
 
 
-async def _pause_quota(run: TaskRun, session: Session) -> None:
+async def _pause_quota(run: TaskRun, session: Session, resets_at: float | None = None) -> None:
+    """Saves the task and leaves it queued until a concrete instant: the provider's reset (from its
+    refusal or the exhausted windows, whichever is later) or, when none is known, a growing, capped
+    backoff, so an account that never reports usage is still retried."""
     if (run.quota_pausing or run.handing_off or not _current(run) or run.finishing
             or run.phase in ("merging", "review") or session.closing):
         return
     run.quota_pausing = True
     try:
         await _persist_recovery(run, session, report=run.outcome)
+        now = time.time()
         resets = [reset for value in _session_quota_windows(session).values()
-                  if (reset := _reset_at(value.get("resetsAt"))) is not None and reset > time.time()]
-        reset = min(resets, default=None)
-        until = datetime.fromtimestamp(reset, timezone.utc).isoformat(timespec="seconds") if reset else "desconocida"
-        reason = f"{_QUOTA_WAIT} hasta {until} (cuenta {session.connection_id})"
+                  if (value.get("status") == "rejected"
+                      or isinstance(value.get("percent"), (int, float)) and value["percent"] >= 100)
+                  if (reset := _reset_at(value.get("resetsAt"))) is not None and reset > now]
+        if resets_at is not None and resets_at > now:
+            resets.append(resets_at)
+        connection_id = str(session.connection_id)
+        retry = None if resets else _next_quota_retry(connection_id)
+        reset = max(resets) if resets else now + _quota_retry_delay(retry or 1)
+        reason = _quota_reason(reset, connection_id, retry)
         async with _lock_for(_item_locks, run.item_id):
             if not _current(run):
                 return
@@ -2331,6 +2372,11 @@ async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, setti
             await _report(task, "attention", session_id=None,
                           report="Saved QA findings are incomplete; they cannot be safely recreated from the summary.")
             return
+    if quota_wait and (legacy := _QUOTA_REASON.match(str(task.get("report") or ""))) and _reset_at(legacy[1]) is None:
+        # A wait saved before retry instants existed ("hasta desconocida"): give it a bounded, durable one.
+        reason = _quota_reason(time.time() + _quota_retry_delay(1), legacy[2], 1)
+        await _wait(task, reason)
+        task = {**task, "report": reason}
     assignment = await _assign(caller, task, _quota_limit(settings))
     if assignment is None:
         if not quota_wait:
@@ -2436,20 +2482,26 @@ async def _assign(caller: Caller, task: Json, quota_limit: float) -> Json | None
                    if connection.get("provider") in PROVIDERS and not connection.get("stale")]
     catalogs, snapshots = await asyncio.gather(
         _account_catalogs(caller, connections), _launch_quota_snapshots(caller, connections))
-    wait = re.match(r"Esperando cuota hasta (\S+) \(cuenta ([^)]+)\)", str(task.get("report") or ""))
+    wait = _QUOTA_REASON.match(str(task.get("report") or ""))
     if wait:
+        connection_id = wait[2]
+        if wait[3]:
+            # The backoff survives restarts through the durable wait it was written in.
+            _quota_retries[connection_id] = max(_quota_retries.get(connection_id, 0), int(wait[3]))
         reset = _reset_at(wait[1])
-        if reset is None or reset > time.time():
+        if reset is not None and reset > time.time():
             # Respect a healthy provider snapshot; the durable wait only fills missing evidence.
-            if not snapshots.get(wait[2]) and not _quota(wait[2]):
-                snapshots[wait[2]] = {"quota_wait": {"percent": 100}}
+            if not snapshots.get(connection_id) and not _quota(connection_id):
+                snapshots[connection_id] = {"quota_wait": {"percent": 100}}
             _schedule_quota(reset)
         else:
-            # Expired evidence must allow a retry even if the last provider snapshot is still exhausted.
-            windows = snapshots.get(wait[2], _quota(wait[2]))
-            snapshots[wait[2]] = {key: value for key, value in windows.items()
-                                  if not isinstance(value, dict)
-                                  or (_reset_at(value.get("resetsAt")) or float("inf")) > time.time()}
+            # Expired evidence retries the account, even one whose provider reports no usage: only
+            # windows the provider still says reset later keep it out.
+            windows = snapshots.get(connection_id, _quota(connection_id))
+            snapshots[connection_id] = {
+                key: value for key, value in windows.items()
+                if not isinstance(value, dict)
+                or (_reset_at(value.get("resetsAt")) or 0.0) > time.time()}
     resets = [reset for windows in snapshots.values() for value in windows.values()
               if isinstance(value, dict)
               if (reset := _reset_at(value.get("resetsAt"))) is not None and reset > time.time()]
@@ -2822,12 +2874,15 @@ def _on_session_event(session: Session, type_: str, data: Json) -> None:
     run = _runs.get(session.id)
     if run is None:
         return
-    quota_error = type_ in ("error", EVENT_TURN_RESULT, EVENT_SESSION_STATUS) and bool(re.search(
-        r"rate[ _-]?limit|usage[ _-]?limit|quota.{0,30}(?:exceed|exhaust)|too many requests|limit.{0,20}reached",
-        str(data), re.IGNORECASE))
+    if type_ == EVENT_TURN_RESULT and data.get("terminalReason") == "completed":
+        # The account works again: its next refusal without a reset starts the backoff over.
+        _quota_retries.pop(str(session.connection_id), None)
+    # Only the adapter's structured classification of a provider refusal, or the account's own
+    # exhausted windows, mean quota: a context limit or a transient 429 never pauses the task.
+    quota_error = type_ == "error" and data.get("code") == QUOTA_EXHAUSTED
     if (run.phase not in ("merging", "review") and not run.finishing and not run.handing_off
             and (_quota_exhausted(session) or quota_error)):
-        _background(_pause_quota(run, session))
+        _background(_pause_quota(run, session, _reset_at(data.get("resetsAt")) if quota_error else None))
         return
     if type_ == EVENT_TURN_RESULT:
         # Capture at event time: queue delivery can start the checkpoint before settlement runs.

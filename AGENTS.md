@@ -288,7 +288,11 @@ in Planification, the Board and the task editor.
   warned once, then the task moves to attention. Reported files that did not change are noted in the handoff.
 - **Quota pause and resume**: when a running session hits the provider limit, the runner saves a snapshot, closes
   the session and leaves the task queued as "Waiting for quota until HH:MM". It relaunches by itself from the
-  snapshot on the first alternative with quota, or when the window resets.
+  snapshot on the first alternative with quota, or when the window resets. Only each adapter's structured quota
+  signal (the provider's error code/type) or the account's exhausted windows pause a task; context limits and
+  transient rate limits never do. Without a known reset the wait gets a concrete, durable retry instant with a
+  growing, capped backoff (5 minutes up to 1 hour), retried even for accounts that report no usage, and reset by a
+  successful turn.
 - **Runner credential**: Start creates or reuses the user's own authentication session labelled "Mooi Software
   Factory", independent of any browser. Signing out on a device does not stop the factory; signing out everywhere,
   revoking it, or an admin ban pauses the items with reason "Credential revoked".

@@ -22,6 +22,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,11 +55,84 @@ RequestHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 class OpenCodeError(RuntimeError):
-    def __init__(self, cause: str, detail: str = "", code: int | None = None) -> None:
+    def __init__(self, cause: str, detail: str = "", code: int | None = None, data: Any = None) -> None:
         super().__init__(f"{cause}: {detail}" if detail else cause)
         self.cause = cause
         self.detail = detail
         self.code = code
+        # The JSON-RPC error's structured `data` (the provider error), kept for classification.
+        self.data = data
+
+
+# OpenCode's own classification of provider errors that mean the account ran out of quota or credit
+# (its non-retryable "quota" class), and the wording it accepts as quota on an HTTP 429. Any other
+# 429 is a transient rate limit.
+_QUOTA_CODES = frozenset({"insufficient_quota", "usage_not_included", "billing_error", "gousagelimiterror",
+                          "budgetlimiterror", "freeusagelimiterror", "creditlimitexceeded",
+                          "account.limitexceeded"})
+_QUOTA_WORDING = re.compile(
+    r"insufficient[-_\s]?(?:quota|balance)|(?<!token_)quota[-_\s]?exceeded|budget exceeded|usage limit"
+    r"|(?<!rate[-_\s])(?<!rate)limit exhausted|package has expired|plan does not yet include", re.IGNORECASE)
+
+
+def quota_refusal(*errors: Any) -> tuple[bool, float | None]:
+    """Whether structured provider errors (the ACP error `data`, OpenCode's retry error) say the account
+    ran out of quota, and when to retry from the provider's `Retry-After` header, when it sent one.
+    Reads only their fields (status, code/type/name, the provider's own message), never free text."""
+    statuses: set[int] = set()
+    codes: set[str] = set()
+    messages: list[str] = []
+    retry_after: float | None = None
+
+    def walk(value: Any, depth: int) -> None:
+        nonlocal retry_after
+        if depth > 5:
+            return
+        if isinstance(value, str) and value.lstrip().startswith("{"):
+            with suppress(ValueError):
+                walk(json.loads(value), depth + 1)
+            return
+        if isinstance(value, list):
+            for entry in value[:20]:
+                walk(entry, depth + 1)
+            return
+        if not isinstance(value, Mapping):
+            return
+        for key in ("statusCode", "status"):
+            if isinstance(value.get(key), int) and not isinstance(value.get(key), bool):
+                statuses.add(value[key])
+        for key in ("code", "type", "name", "errorType"):
+            if isinstance(value.get(key), str):
+                codes.add(value[key].strip().lower())
+        if isinstance(value.get("message"), str):
+            messages.append(value["message"])
+        headers = value.get("responseHeaders")
+        if isinstance(headers, Mapping) and retry_after is None:
+            retry_after = _retry_after({str(key).lower(): item for key, item in headers.items()})
+        for key in ("data", "error", "errors", "responseBody", "cause"):
+            if key in value:
+                walk(value[key], depth + 1)
+
+    for error in errors:
+        walk(error, 0)
+    exhausted = (402 in statuses or bool(codes & _QUOTA_CODES)
+                 or 429 in statuses and any(_QUOTA_WORDING.search(message) for message in messages))
+    return exhausted, retry_after
+
+
+def _retry_after(headers: Mapping[str, Any]) -> float | None:
+    milliseconds = headers.get("retry-after-ms")
+    with suppress(TypeError, ValueError):
+        if milliseconds is not None:
+            return time.time() + max(0.0, float(milliseconds) / 1000)
+    value = headers.get("retry-after")
+    if value is None:
+        return None
+    with suppress(TypeError, ValueError):
+        return time.time() + max(0.0, float(value))
+    with suppress(TypeError, ValueError):
+        return parsedate_to_datetime(str(value)).timestamp()
+    return None
 
 
 def _rpc_error_detail(error: Mapping[str, Any]) -> str:
@@ -440,7 +514,7 @@ class Acp:
             error = frame.get("error")
             if isinstance(error, dict):
                 future.set_exception(OpenCodeError("the OpenCode CLI rejected a request",
-                                                   _rpc_error_detail(error), error.get("code")))
+                                                   _rpc_error_detail(error), error.get("code"), error.get("data")))
             else:
                 future.set_result(frame.get("result"))
         elif "id" in frame:
