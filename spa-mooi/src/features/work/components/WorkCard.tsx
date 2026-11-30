@@ -36,7 +36,7 @@ export const WorkCard = ({ entry, projectName, repository, busy, onOpen, onStart
   const tasks = entry.item?.tasks ?? [];
   const done = tasks.filter((task) => task.status === 'done').length;
   const attention = tasks.filter((task) => task.status === 'attention' || task.status === 'review').length;
-  const pendingChanges = (entry.item?.changeRequests ?? []).filter((change) => change.status === 'awaiting_confirmation').length;
+  const pendingChanges = (entry.item?.changeRequests ?? []).filter((change) => change.status === 'awaiting_confirmation' || change.status === 'attention').length;
   const changes = openChangeCounts(entry.item);
   const running = tasks.filter((task) => task.status === 'running' || task.status === 'merging').length;
   const commits = entry.column === 'pendingDeploy' || entry.column === 'deployed' ? mergeCommits(entry.item) : [];
@@ -86,7 +86,7 @@ export const WorkCard = ({ entry, projectName, repository, busy, onOpen, onStart
         <div className="flex flex-wrap gap-1.5 px-1.5"><Badge tone="success">Tasks complete</Badge><WorkChangeBadges item={entry.item} /></div>
       ) : null}
 
-      {entry.item && !(entry.item.status === 'running' && tasks.length > 0 && done === tasks.length && changes.length > 0) && changes.some((change) => change.status !== 'awaiting_confirmation') ? (
+      {entry.item && !(entry.item.status === 'running' && tasks.length > 0 && done === tasks.length && changes.length > 0) && changes.some((change) => change.status !== 'awaiting_confirmation' && change.status !== 'attention') ? (
         <div className="flex flex-wrap gap-1.5 px-1.5"><WorkChangeBadges item={entry.item} /></div>
       ) : null}
 

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowUpRight, Check, FileText, ListPlus, PencilLine, Send, Trash2, X, type LucideIcon } from 'lucide-react';
+import { ArrowUpRight, Check, FileText, ListPlus, PencilLine, RotateCcw, Send, Trash2, X, type LucideIcon } from 'lucide-react';
 import { sessionPath } from '@/app/paths';
 import { decideWorkChange, requestWorkChange } from '@/features/work/api/workApi';
 import type { UseProjectWork } from '@/features/work/hooks/useProjectWork';
@@ -65,13 +65,13 @@ const ChangeCard = ({ projectId, item, change, busy, run }: ChangeCardProps) => 
   const state = CHANGE_STATUS[change.status];
   const operations = change.proposal?.operations ?? [];
   const proposalText = change.proposal?.text;
-  const decide = (decision: 'accept' | 'reject') => {
+  const decide = (decision: 'accept' | 'retry' | 'reject') => {
     void run(() => decideWorkChange(projectId, item.id, change.id, decision));
   };
 
   return (
     <li className={cn('flex flex-col gap-2 rounded-card border bg-surface px-3 py-2.5',
-      change.status === 'awaiting_confirmation' ? 'border-warning/40' : 'border-line')}>
+      change.status === 'awaiting_confirmation' || change.status === 'attention' ? 'border-warning/40' : 'border-line')}>
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={state.tone}>{state.label}</Badge>
         {change.createdAt ? <span className="text-xs text-ink-subtle">{formatRelativeTime(change.createdAt)}</span> : null}
@@ -83,6 +83,16 @@ const ChangeCard = ({ projectId, item, change, busy, run }: ChangeCardProps) => 
             className="inline-flex items-center gap-1 text-xs font-semibold text-brand underline-offset-4 hover:underline">
             Analyst session <ArrowUpRight className="size-3.5" />
           </Link>
+        ) : null}
+        {change.status === 'attention' ? (
+          <span className="ml-auto flex gap-2">
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => decide('retry')}>
+              <RotateCcw className="size-4" /> Retry
+            </Button>
+            <Button size="sm" variant="danger" disabled={busy} onClick={() => decide('reject')}>
+              <X className="size-4" /> Reject
+            </Button>
+          </span>
         ) : null}
         {change.status === 'awaiting_confirmation' ? (
           <span className="ml-auto flex gap-2">

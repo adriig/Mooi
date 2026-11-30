@@ -28,6 +28,7 @@ export const CHANGE_STATUS: Record<WorkChangeStatus, { label: string; tone: Tone
   queued: { label: 'Queued', tone: 'accent' },
   analyzing: { label: 'Analyzing', tone: 'info' },
   awaiting_confirmation: { label: 'Awaiting confirmation', tone: 'warning' },
+  attention: { label: 'Needs you', tone: 'danger' },
   applied: { label: 'Applied', tone: 'success' },
   rejected: { label: 'Rejected', tone: 'neutral' },
 };
@@ -43,8 +44,8 @@ export const taskState = (task: WorkTask, tasks: WorkTask[]): WorkTaskStatus | '
 export const taskEditable = (task: WorkTask): boolean =>
   task.status === 'planned' || task.status === 'queued' || task.status === 'attention';
 
-export type OpenChangeStatus = 'queued' | 'analyzing' | 'awaiting_confirmation';
-export const OPEN_CHANGE_STATUSES: OpenChangeStatus[] = ['queued', 'analyzing', 'awaiting_confirmation'];
+export type OpenChangeStatus = 'queued' | 'analyzing' | 'awaiting_confirmation' | 'attention';
+export const OPEN_CHANGE_STATUSES: OpenChangeStatus[] = ['queued', 'analyzing', 'awaiting_confirmation', 'attention'];
 
 /** Change requests still open, by status; applied and rejected ones never keep an item active. */
 export const openChangeCounts = (item: WorkItem | null | undefined): { status: OpenChangeStatus; count: number }[] => {

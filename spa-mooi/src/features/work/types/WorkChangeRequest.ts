@@ -2,7 +2,7 @@ import type { WorkAssignment } from '@/features/work/types/WorkAssignment';
 import type { WorkTaskCategory } from '@/features/work/types/WorkTaskCategory';
 import type { WorkTaskUpdate } from '@/features/work/types/WorkTaskUpdate';
 
-export type WorkChangeStatus = 'queued' | 'analyzing' | 'awaiting_confirmation' | 'applied' | 'rejected';
+export type WorkChangeStatus = 'queued' | 'analyzing' | 'awaiting_confirmation' | 'attention' | 'applied' | 'rejected';
 
 /** A task the analyst proposes to add; mirrors the platform's task draft. */
 export interface WorkChangeTaskDraft {
@@ -47,4 +47,8 @@ export interface WorkChangeRequest {
   createdAt: string | null;
   updatedAt: string | null;
   finishedAt: string | null;
+  /** Failed analyst starts so far; at the factory limit the request moves to `attention`. */
+  startFailures?: number;
+  /** When the runner retries a failed analyst start; null once started or after the limit. */
+  nextAttemptAt?: string | null;
 }

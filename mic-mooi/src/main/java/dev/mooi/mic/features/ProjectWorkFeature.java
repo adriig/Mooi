@@ -491,12 +491,24 @@ public class ProjectWorkFeature {
             WorkItem item = lockedItem(projectId, itemId);
             feature(item);
             WorkChangeRequest row = change(itemId, changeId);
-            if (row.getStatus() != ChangeStatus.awaiting_confirmation) {
+            boolean attention = row.getStatus() == ChangeStatus.attention;
+            if (row.getStatus() != ChangeStatus.awaiting_confirmation && !attention) {
                 throw conflict("This change is not waiting for a decision");
             }
-            row.setStatus(decision.decision() == Decision.accept ? ChangeStatus.queued : ChangeStatus.rejected);
-            row.setConfirmedAt(decision.decision() == Decision.accept ? OffsetDateTime.now(clock) : null);
-            row.setFinishedAt(decision.decision() == Decision.reject ? OffsetDateTime.now(clock) : null);
+            // Retry only answers an analyst that could not start; accept only answers a scope proposal.
+            if ((decision.decision() == Decision.retry) != attention && decision.decision() != Decision.reject) {
+                throw conflict(attention ? "Retry or reject this change" : "Accept or reject this change");
+            }
+            boolean requeue = decision.decision() != Decision.reject;
+            row.setStatus(requeue ? ChangeStatus.queued : ChangeStatus.rejected);
+            // A manual retry restarts the start-failure count and backoff; an accepted proposal keeps its own.
+            if (attention) {
+                row.setStartFailures(0);
+                row.setNextAttemptAt(null);
+            } else {
+                row.setConfirmedAt(requeue ? OffsetDateTime.now(clock) : null);
+            }
+            row.setFinishedAt(!requeue ? OffsetDateTime.now(clock) : null);
             row.setSessionId(null);
             changes.save(row);
             List<WorkTask> all = tasks.findByItemId(itemId);
@@ -507,7 +519,7 @@ public class ProjectWorkFeature {
         private void completeIfReady(WorkItem item, List<WorkTask> all) {
             if (!all.isEmpty() && all.stream().allMatch(task -> task.getStatus() == TaskStatus.done)
                     && !changes.existsByItemIdAndStatusIn(item.getId(), List.of(ChangeStatus.queued,
-                            ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation))) {
+                            ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation, ChangeStatus.attention))) {
                 item.setStatus(ItemStatus.done);
                 item.setFinishedAt(OffsetDateTime.now(clock));
             }
@@ -658,6 +670,7 @@ public class ProjectWorkFeature {
                     throw conflict("The feature is not at a safe analysis point");
                 }
                 row.setSessionId(progress.sessionId());
+                row.setNextAttemptAt(null);
                 Map<String, Object> proposal = proposal(row);
                 proposal.put("operations", List.of());
                 row.setProposal(json.writeValueAsString(proposal));
@@ -681,8 +694,16 @@ public class ProjectWorkFeature {
                     }
                     row.setFinishedAt(OffsetDateTime.now(clock));
                 } else if (progress.status() != ChangeStatus.queued
-                        && progress.status() != ChangeStatus.awaiting_confirmation) {
+                        && progress.status() != ChangeStatus.awaiting_confirmation
+                        && progress.status() != ChangeStatus.attention) {
                     throw badRequest("Invalid analyst transition");
+                }
+                if (progress.status() == ChangeStatus.applied
+                        || progress.status() == ChangeStatus.awaiting_confirmation) row.setStartFailures(0);
+                // The runner persists failed starts here so the count and backoff survive restarts.
+                if (progress.startFailures() != null) row.setStartFailures(progress.startFailures());
+                if (progress.status() == ChangeStatus.queued || progress.status() == ChangeStatus.attention) {
+                    row.setNextAttemptAt(progress.status() == ChangeStatus.queued ? progress.retryAt() : null);
                 }
                 if (progress.analysis() != null) row.setAnalysis(progress.analysis().strip());
                 if (progress.proposalText() != null) {
@@ -692,7 +713,9 @@ public class ProjectWorkFeature {
                 }
                 // A new scope proposal always requires a fresh explicit decision.
                 if (progress.status() == ChangeStatus.awaiting_confirmation) row.setConfirmedAt(null);
-                if (progress.status() == ChangeStatus.queued) row.setSessionId(null);
+                if (progress.status() == ChangeStatus.queued || progress.status() == ChangeStatus.attention) {
+                    row.setSessionId(null);
+                }
             }
             row.setStatus(progress.status());
             changes.save(row);
@@ -704,7 +727,7 @@ public class ProjectWorkFeature {
         private ChangeRequestPayload changePayload(WorkChangeRequest row) {
             return new ChangeRequestPayload(row.getId(), row.getItemId(), row.getRequest(), row.getStatus(),
                     row.getAnalysis(), proposal(row), row.getSessionId(), row.getConfirmedAt(), row.getCreatedAt(),
-                    row.getUpdatedAt(), row.getFinishedAt());
+                    row.getUpdatedAt(), row.getFinishedAt(), row.getStartFailures(), row.getNextAttemptAt());
         }
 
         @Transactional
@@ -1212,7 +1235,7 @@ public class ProjectWorkFeature {
             tasks.save(task);
             if (all.stream().allMatch(other -> other.getStatus() == TaskStatus.done)
                     && !changes.existsByItemIdAndStatusIn(item.getId(), List.of(ChangeStatus.queued,
-                            ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation))) {
+                            ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation, ChangeStatus.attention))) {
                 item.setStatus(ItemStatus.done);
                 item.setFinishedAt(now);
                 finishTasks(all, now, "Work item is done; unfinished task was cancelled");
@@ -1432,7 +1455,7 @@ public class ProjectWorkFeature {
                 qa.setFinishedAt(now);
                 if (all.stream().allMatch(task -> task.getStatus() == TaskStatus.done || task == qa)
                         && !changes.existsByItemIdAndStatusIn(item.getId(), List.of(ChangeStatus.queued,
-                                ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation))) {
+                                ChangeStatus.analyzing, ChangeStatus.awaiting_confirmation, ChangeStatus.attention))) {
                     item.setStatus(ItemStatus.done);
                     item.setFinishedAt(now);
                 }
@@ -2938,6 +2961,10 @@ public class ProjectWorkFeature {
         private OffsetDateTime confirmedAt;
         @Column(name = "finished_at")
         private OffsetDateTime finishedAt;
+        @Column(name = "start_failures", nullable = false)
+        private int startFailures;
+        @Column(name = "next_attempt_at")
+        private OffsetDateTime nextAttemptAt;
     }
 
     public interface WorkChangeRequestRepository extends JpaRepository<WorkChangeRequest, UUID> {
@@ -3506,9 +3533,9 @@ public class ProjectWorkFeature {
     /** Why an issue is closed, as GitHub names it: delivered, or closed without delivering anything. */
     public enum IssueStateReason { completed, not_planned }
 
-    public enum ChangeStatus { queued, analyzing, awaiting_confirmation, applied, rejected }
+    public enum ChangeStatus { queued, analyzing, awaiting_confirmation, attention, applied, rejected }
 
-    public enum Decision { accept, reject }
+    public enum Decision { accept, retry, reject }
 
     public enum ChangeOperationKind { spec, add_task, update_task, delete_task }
 
@@ -3518,7 +3545,8 @@ public class ProjectWorkFeature {
 
     public record ChangeProgress(@NotNull ChangeStatus status, @NotNull UUID sessionId,
                                   @Size(max = 20_000) String analysis,
-                                  @Size(max = 20_000) String proposalText) { }
+                                  @Size(max = 20_000) String proposalText,
+                                  @Min(0) Integer startFailures, OffsetDateTime retryAt) { }
 
     public record ChangeOperation(@NotNull ChangeOperationKind kind, UUID taskId,
                                    @Valid ItemUpdate item, @Valid TaskDraft draft, @Valid TaskUpdate task) { }
@@ -3527,7 +3555,8 @@ public class ProjectWorkFeature {
 
     public record ChangeRequestPayload(UUID id, UUID itemId, String request, ChangeStatus status, String analysis,
                                         Map<String, Object> proposal, UUID sessionId, OffsetDateTime confirmedAt,
-                                        OffsetDateTime createdAt, OffsetDateTime updatedAt, OffsetDateTime finishedAt) { }
+                                        OffsetDateTime createdAt, OffsetDateTime updatedAt, OffsetDateTime finishedAt,
+                                        int startFailures, OffsetDateTime nextAttemptAt) { }
 
     /** Who runs a task. Any field may be empty: the platform fills it with the player's defaults at launch. */
     public record Assignment(@Size(max = 32) String provider, @Size(max = 64) String connectionId,

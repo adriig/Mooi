@@ -42,7 +42,7 @@ import weakref
 from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, overload
 from urllib.parse import quote
@@ -1146,7 +1146,7 @@ Platform API:
 - `POST {work}/features` with JSON `{{"title", "spec", "dependsOn": null, "tasks": [{{"key", "title", "category", "description", "acceptance", "assignment": {{"provider", "connectionId", "model", "effort"}}, "alternatives": [], "autoMerge": true, "tests": false, "qa": {{"acceptance", "assignment"}}, "dependsOn": ["<key>"]}}]}}`.
 - `PATCH {work}/items/<itemId>` (`title`, `spec`, `dependsOn`: an item id, or "" to clear); `POST {work}/items/<itemId>/tasks` (one task as above); `PATCH {work}/items/<itemId>/tasks/<taskId>` (any task field; `dependsOn` replaces the list); `DELETE {work}/items/<itemId>/tasks/<taskId>`.
 - To change an ongoing feature without pausing it, `GET {work}/items/<itemId>/change-requests` lists its requests; `POST` there with JSON `{{"request": "<requested change>"}}` queues one. A dedicated analyst handles it at a safe point. Items and `work.item` events include `changeRequests`, with status, analysis and proposal.
-- `POST {work}/items/<itemId>/change-requests/<changeId>/decision` with JSON `{{"decision": "accept" | "reject", "userConfirmed": true}}` decides a proposal awaiting confirmation. **Both decisions require the user's explicit confirmation of that specific proposal. Never infer it from the initial change request or decide autonomously.** Acceptance relaunches the analyst with permission; completed and active tasks remain immutable, so rework becomes delta tasks.
+- `POST {work}/items/<itemId>/change-requests/<changeId>/decision` with JSON `{{"decision": "accept" | "reject", "userConfirmed": true}}` decides a proposal awaiting confirmation; `"retry"` instead of `"accept"` restarts a request in `attention` whose analyst session could not start (it keeps its own failure count and backoff otherwise). **Both decisions require the user's explicit confirmation of that specific proposal. Never infer it from the initial change request or decide autonomously.** Acceptance relaunches the analyst with permission; completed and active tasks remain immutable, so rework becomes delta tasks.
 - Only when explicitly requested, `POST {work}/items/<itemId>/reassign` rechecks current quota for tasks not yet running and applies the first available saved assignment/fallback; `POST {work}/items/<itemId>/tasks/<taskId>/retry` restarts a queued task or one waiting to retry. Neither starts work on a planned item.
 - Only after the user's explicit decision, `POST {work}/items/<itemId>/tasks/<taskId>/restart-clean` discards saved recovery for an attention task without a session. First confirm: “El estado guardado de esta tarea no puede recuperarse. Reiniciarla desde cero descartará cualquier cambio no integrado de la sesión anterior. Esta acción no puede recuperar ese trabajo.” Retry preserves recovery; restart-clean permanently invalidates old evidence.
 - A development task in attention may carry `blockerHandoff` (`kind`: `product` or `platform`, `cause`, `nextStep`, `obstacles`, `files`, `verifications`, `preparation`, `revision`, `active`, earlier revisions in `history`). Only when the user asks, and only for an active `product` blocker, `POST {work}/items/<itemId>/tasks/<taskId>/follow-up-issue` with JSON `{{"kind": "defect" | "debt", "title": "<optional>"}}` opens one NEW issue prefilled from the handoff and linked to the task (`followUpIssue`); repeating it returns the same issue. It starts nothing and creates no assignment: the issue still needs Define and the user's acceptance.
@@ -1499,6 +1499,8 @@ async def _advance_changes(item: Json, caller: Caller, player_id: UUID, settings
     if any(run.item_id == UUID(item["id"]) and get_registry().get(run.session_id) is not None
            for run in _analysts.values()):
         return True  # The previous analyst is still finishing its final turn/cleanup.
+    if _analyst_backoff_pending(queued):
+        return False  # Backing off after a failed start: the item's tasks keep launching meanwhile.
     if (any(task["status"] == "merging" for task in item.get("tasks", []))
             or any(run.item_id == UUID(item["id"]) and run.phase in ("resolving", "merging")
                    for run in _runs.values())):
@@ -1521,11 +1523,43 @@ async def _advance_changes(item: Json, caller: Caller, player_id: UUID, settings
             projectId=project.id, provider=assignment["provider"], connectionId=UUID(assignment["connectionId"]),
             branch=project.default_branch, model=assignment.get("model"), effort=assignment.get("effort"),
             initialMessage=_analyst_brief(item, queued)), caller, session_id=run.session_id)
-    except Exception:
+    except Exception as failure:
+        LOG.warning("Analyst session for item %s could not start", item["id"], exc_info=True)
         _analysts.pop(run.session_id, None)
-        await _change_state(run, "queued", analysis="Analyst session could not start; waiting to retry")
-        raise
+        # The failure count is durable on the request: it survives restarts and grows the backoff.
+        failures = int(queued.get("startFailures") or 0) + 1
+        if failures >= settings["maxAttempts"]:
+            await _change_state(run, "attention", startFailures=failures,
+                                analysis=f"The analyst session could not start after {failures} attempts "
+                                         f"({_brief_error(failure)}). Retry it or reject the request.")
+        else:
+            delay = min(_ANALYST_BACKOFF_BASE * 2 ** (failures - 1), _ANALYST_BACKOFF_MAX)
+            await _change_state(run, "queued", startFailures=failures,
+                                retryAt=(datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(),
+                                analysis=f"Analyst session could not start (attempt {failures} of "
+                                         f"{settings['maxAttempts']}); retrying in {int(delay)} s")
+        return False
     return True
+
+
+_ANALYST_BACKOFF_BASE = 30.0
+_ANALYST_BACKOFF_MAX = 600.0
+
+
+def _brief_error(failure: Exception) -> str:
+    return (str(failure) or type(failure).__name__)[:300]
+
+
+def _analyst_backoff_pending(change: Json) -> bool:
+    """A queued request whose persisted next attempt lies in the future waits without blocking launches."""
+    value = change.get("nextAttemptAt")
+    if not value:
+        return False
+    try:
+        due = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return due.tzinfo is not None and due > datetime.now(timezone.utc)
 
 
 async def _after_analyst_turn(run: AnalystRun) -> None:
@@ -2113,6 +2147,27 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
             LOG.warning("Task %s session %s disappeared; restoring attempt %s segment %s snapshot %s",
                         task["id"], session_id, task["attempts"], task.get("segments", 0),
                         recovery["snapshotRevision"])
+            if task.get("contextHandoff") not in (*_HANDOFF_STATES, CONTINUATION):
+                # A session that vanished or failed on its own (not a voluntary handoff, an automatic
+                # continuation, a quota pause or a revoked credential, which never reach this branch)
+                # consumes an attempt even when its snapshot changed, so a provider that fails every
+                # turn cannot loop forever.
+                attempts = task["attempts"] + 1
+                if attempts - task.get("attemptsBase", 0) > settings["maxAttempts"]:
+                    item = await _report(task, "attention", clear_session=True, attempts=attempts,
+                                         report="Its session ended several times before finishing "
+                                                f"({settings['maxAttempts']} allowed). Retry or Resume the item "
+                                                "to try again.")
+                else:
+                    # contextHandoff is cleared: the next launch reads the snapshot of the attempt it follows.
+                    item = await _report({**task, "contextHandoff": None}, "queued", clear_session=True,
+                                         attempts=attempts,
+                                         report=f"Session lost; retrying (attempt {attempts + 1})")
+                    resumed = next((row for row in item.get("tasks", tasks) if row["id"] == task["id"]), None)
+                    if resumed and resumed["status"] == "queued":
+                        recoveries[task["id"]] = recovery
+                tasks = item.get("tasks", tasks)
+                continue
             queued = await _queue_context_continuation(task, recovery, settings)
             tasks = queued.get("tasks", tasks)
             resumed = next((row for row in tasks if row["id"] == task["id"]), None)

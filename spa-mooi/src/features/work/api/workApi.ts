@@ -76,8 +76,8 @@ export const requestWorkChange = (projectId: string, itemId: string, request: st
   send<WorkItem>(workPath(projectId, `/items/${itemId}/change-requests`), 'POST',
     'Could not queue this change request.', { request });
 
-/** The user's explicit decision on a proposal awaiting confirmation; acceptance applies it. */
-export const decideWorkChange = (projectId: string, itemId: string, changeId: string, decision: 'accept' | 'reject') =>
+/** The user's explicit decision on a proposal awaiting confirmation (acceptance applies it) or a retry of an analyst that could not start. */
+export const decideWorkChange = (projectId: string, itemId: string, changeId: string, decision: 'accept' | 'retry' | 'reject') =>
   send<WorkItem>(workPath(projectId, `/items/${itemId}/change-requests/${changeId}/decision`), 'POST',
     'Could not decide this change request.', { decision });
 

@@ -1,0 +1,35 @@
+databaseChangeLog:
+  - changeSet:
+      id: 070-work-change-request-attention
+      author: mooi
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE work_change_requests DROP CONSTRAINT ck_work_change_requests_status;
+              ALTER TABLE work_change_requests ADD CONSTRAINT ck_work_change_requests_status CHECK
+                (status IN ('queued', 'analyzing', 'awaiting_confirmation', 'attention', 'applied', 'rejected'));
+        - addColumn:
+            tableName: work_change_requests
+            columns:
+              - column:
+                  name: start_failures
+                  type: int
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: next_attempt_at
+                  type: timestamptz
+      rollback:
+        - dropColumn:
+            tableName: work_change_requests
+            columnName: next_attempt_at
+        - dropColumn:
+            tableName: work_change_requests
+            columnName: start_failures
+        - sql:
+            sql: |
+              UPDATE work_change_requests SET status = 'queued' WHERE status = 'attention';
+              ALTER TABLE work_change_requests DROP CONSTRAINT ck_work_change_requests_status;
+              ALTER TABLE work_change_requests ADD CONSTRAINT ck_work_change_requests_status CHECK
+                (status IN ('queued', 'analyzing', 'awaiting_confirmation', 'applied', 'rejected'));
