@@ -4,18 +4,19 @@ import { canRestartTaskClean, cleanRestartWarning } from '../src/features/work/l
 
 const task = (overrides: Partial<WorkTask> = {}) => ({
   status: 'attention', sessionId: null, report: 'Recovery unavailable',
-  recoveryDisposition: { state: 'missing' },
+  recoveryDisposition: { state: 'missing', canRestartClean: true },
   ...overrides,
 } as WorkTask);
 
 describe('clean restart eligibility', () => {
-  test.each(['missing', 'invalid', 'incomplete', 'unrestorable'])('allows structured state %s', (state: string) => {
-    expect(canRestartTaskClean(task({ recoveryDisposition: { state } }))).toBe(true);
+  test.each(['missing', 'invalid', 'incomplete', 'unrestorable'])('follows the server decision for %s', (state: string) => {
+    expect(canRestartTaskClean(task({ recoveryDisposition: { state, canRestartClean: true } }))).toBe(true);
+    expect(canRestartTaskClean(task({ recoveryDisposition: { state, canRestartClean: false } }))).toBe(false);
   });
 
   test.each([
-    task({ status: 'planned' }),
-    task({ recoveryDisposition: { state: 'recoverable' } }),
+    task({ recoveryDisposition: { state: 'missing' } }),
+    task({ recoveryDisposition: { state: 'recoverable', canRestartClean: false } }),
     task({ recoveryDisposition: { state: 'normal' } }),
     task({ recoveryDisposition: null }),
     task({ report: 'Recovery unavailable', recoveryDisposition: undefined }),

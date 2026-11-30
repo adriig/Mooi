@@ -9,6 +9,10 @@ export interface RecoveryDisposition {
   state: 'normal' | 'missing' | 'recoverable' | 'invalid' | 'incomplete' | 'unrestorable' | 'discarded' | string;
   restartPending?: boolean;
   discardedAttempt?: number | null;
+  /** Attempt of the task's current recovery snapshot (its latest non-discarded one); null when none. */
+  snapshotAttempt?: number | null;
+  /** The only clean-restart eligibility rule, computed by mic-mooi. */
+  canRestartClean?: boolean;
 }
 
 /** Structured, bounded evidence from one independent QA delivery. */

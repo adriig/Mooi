@@ -20,7 +20,7 @@ class OrphanTaskReconciliationTest(unittest.IsolatedAsyncioTestCase):
                      "lastSnapshotRevision": "a" * 64, "contextHandoff": "continuation",
                      "sessionId": str(uuid4()), "qaOf": None, "dependsOn": [], "autoMerge": False,
                      "assignment": {"provider": "claude", "connectionId": str(uuid4()), "model": "sonnet"},
-                     "alternatives": [], "recoveryDisposition": {"state": "recoverable"}}
+                     "alternatives": [], "recoveryDisposition": {"state": "recoverable", "snapshotAttempt": 4}}
         self.item = {"id": str(uuid4()), "projectId": str(uuid4()), "kind": "feature", "title": "Feature",
                      "status": "running", "tasks": [self.task], "changeRequests": []}
         self.recovery = {"taskId": self.task["id"], "attempt": 4, "segment": 2, "snapshotValid": True,

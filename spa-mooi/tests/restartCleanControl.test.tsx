@@ -25,7 +25,7 @@ mock.module('@/shared/components/Modal', () => ({
 }));
 const { RestartCleanControl } = await import('../src/features/work/components/RestartCleanControl');
 const eligibleTask = {
-  id: 'task-1', status: 'attention', sessionId: null, recoveryDisposition: { state: 'missing' },
+  id: 'task-1', status: 'attention', sessionId: null, recoveryDisposition: { state: 'missing', canRestartClean: true },
 } as never;
 
 afterEach(() => cleanup());
@@ -48,7 +48,7 @@ describe('RestartCleanControl', () => {
 
   test('does not render for recoverable evidence', () => {
     render(React.createElement(RestartCleanControl, {
-      task: { ...eligibleTask, recoveryDisposition: { state: 'recoverable' } }, busy: false, onRestart: mock(async () => true),
+      task: { ...eligibleTask, recoveryDisposition: { state: 'recoverable', canRestartClean: false } }, busy: false, onRestart: mock(async () => true),
     }));
     expect(screen.queryByRole('button', { name: 'Restart clean' })).toBeNull();
   });

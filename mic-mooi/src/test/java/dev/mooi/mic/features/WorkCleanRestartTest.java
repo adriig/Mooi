@@ -55,15 +55,15 @@ class WorkCleanRestartTest {
 
     @Test
     void persistsDiscardAndClearsOnlyTransientState() {
-        task.setRecoveryDisposition("missing");
+        task.setRecoveryVerdict("missing");
         task.setQaReport("{\"outcome\":\"defect\"}");
         task.setQaRounds(2);
         var payload = work.restartCleanTask(owner, project, itemId, task.getId()).tasks().getFirst();
         assertEquals(TaskStatus.planned, payload.status());
         assertEquals(4, payload.attempts());
         assertEquals(4, payload.attemptsBase());
-        assertEquals(new RecoveryDisposition("discarded", true, 4), payload.recoveryDisposition());
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertEquals(new RecoveryDisposition("discarded", true, 4, null, false), payload.recoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         assertEquals(0, payload.segments());
         assertEquals(0, payload.stalledSegments());
         assertNull(payload.lastSnapshotRevision());
@@ -81,10 +81,13 @@ class WorkCleanRestartTest {
 
     @Test
     void refusesCleanRestartWhileCurrentSnapshotIsStillValid() {
-        task.setRecoveryDisposition("unrestorable");
-        var snapshot = mock(TaskRecovery.class);
-        when(snapshot.isSnapshotValid()).thenReturn(true);
-        when(recoveries.findByTaskIdAndAttempt(task.getId(), task.getAttempts())).thenReturn(Optional.of(snapshot));
+        task.setRecoveryVerdict("unrestorable");
+        task.setRecoveryVerdict(null);
+        TaskRecovery snapshot = new TaskRecovery();
+        snapshot.setTaskId(task.getId());
+        snapshot.setAttempt(3);
+        snapshot.setSnapshotValid(true);
+        when(recoveries.findByTaskId(task.getId())).thenReturn(List.of(snapshot));
 
         var failure = assertThrows(ResponseStatusException.class,
                 () -> work.restartCleanTask(owner, project, itemId, task.getId()));
@@ -114,7 +117,7 @@ class WorkCleanRestartTest {
 
     @Test
     void repeatedDecisionIsAStableConflictAndCannotReenableEvidence() {
-        task.setRecoveryDisposition("missing");
+        task.setRecoveryVerdict("missing");
         work.restartCleanTask(owner, project, itemId, task.getId());
         var first = assertThrows(ResponseStatusException.class,
                 () -> work.restartCleanTask(owner, project, itemId, task.getId()));
@@ -123,16 +126,16 @@ class WorkCleanRestartTest {
         assertEquals(409, first.getStatusCode().value());
         assertEquals(first.getReason(), again.getReason());
         assertEquals(4, task.getDiscardedAttempt());
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         when(tasks.findById(task.getId())).thenReturn(Optional.of(task));
         assertEquals(409, assertThrows(ResponseStatusException.class,
                 () -> work.recovery(task.getId(), 4)).getStatusCode().value());
-        verify(recoveries).findByTaskIdAndAttempt(task.getId(), 4);
+        verify(recoveries).findByTaskId(task.getId());
     }
 
     @Test
     void discardedAttemptRejectsDelayedRecoveryWritesAndProgress() {
-        task.setRecoveryDisposition("missing");
+        task.setRecoveryVerdict("missing");
         work.restartCleanTask(owner, project, itemId, task.getId());
         when(tasks.findLockedById(task.getId())).thenReturn(Optional.of(task));
         when(tasks.findById(task.getId())).thenReturn(Optional.of(task));
@@ -152,35 +155,35 @@ class WorkCleanRestartTest {
 
     @Test
     void cleanDispositionSurvivesWaitingAndIsConsumedOnlyWithAcceptedRunningSession() {
-        task.setRecoveryDisposition("missing");
+        task.setRecoveryVerdict("missing");
         work.restartCleanTask(owner, project, itemId, task.getId());
         when(tasks.findById(task.getId())).thenReturn(Optional.of(task));
         when(tasks.findLockedById(task.getId())).thenReturn(Optional.of(task));
         work.progress(task.getId(), launchProgress(TaskStatus.queued, null));
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         assertEquals(5, task.getAttempts());
         item.setStatus(ItemStatus.paused);
         UUID session = UUID.randomUUID();
         work.progress(task.getId(), launchProgress(TaskStatus.running, session));
         assertNull(task.getSessionId());
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         item.setStatus(ItemStatus.running);
         work.progress(task.getId(), launchProgress(TaskStatus.attention, null));
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         assertEquals(409, assertThrows(ResponseStatusException.class,
                 () -> work.progress(task.getId(), launchProgress(TaskStatus.running, null)))
                 .getStatusCode().value());
-        assertEquals("clean_restart", task.getRecoveryDisposition());
+        assertTrue(task.isCleanRestartPending());
         work.progress(task.getId(), launchProgress(TaskStatus.running, session));
         assertEquals(session, task.getSessionId());
-        assertNull(task.getRecoveryDisposition());
+        assertFalse(task.isCleanRestartPending());
         assertEquals(4, task.getDiscardedAttempt());
         // Receipt replay is harmless and cannot re-enable old evidence.
         work.progress(task.getId(), launchProgress(TaskStatus.running, session));
-        assertNull(task.getRecoveryDisposition());
+        assertFalse(task.isCleanRestartPending());
         assertEquals(409, assertThrows(ResponseStatusException.class,
                 () -> work.recovery(task.getId(), 4)).getStatusCode().value());
-        verify(recoveries).findByTaskIdAndAttempt(task.getId(), 4);
+        verify(recoveries).findByTaskId(task.getId());
     }
 
     private TaskProgress launchProgress(TaskStatus status, UUID session) {
@@ -222,11 +225,12 @@ class WorkCleanRestartTest {
         TaskRecovery recovery = new TaskRecovery();
         recovery.setTaskId(task.getId());
         recovery.setSnapshotValid(false);
-        when(recoveries.findCurrentByItemId(itemId)).thenReturn(List.of(recovery));
+        when(recoveries.findByItemId(itemId)).thenReturn(List.of(recovery));
         var payload = work.retryTask(owner, project, itemId, task.getId()).tasks().getFirst();
-        assertNull(task.getRecoveryDisposition());
+        assertNull(task.getRecoveryVerdict());
+        assertFalse(task.isCleanRestartPending());
         assertNull(task.getDiscardedAttempt());
-        assertEquals(new RecoveryDisposition("invalid", false, null), payload.recoveryDisposition());
+        assertEquals(new RecoveryDisposition("invalid", false, null, 0, false), payload.recoveryDisposition());
         assertEquals("snapshot", payload.lastSnapshotRevision());
         assertEquals("requested", payload.contextHandoff());
         assertEquals(3, payload.segments());
@@ -238,8 +242,12 @@ class WorkCleanRestartTest {
         TaskRecovery recovery = new TaskRecovery();
         recovery.setTaskId(task.getId());
         recovery.setSnapshotValid(true);
-        when(recoveries.findCurrentByItemId(itemId)).thenReturn(List.of(recovery));
+        when(recoveries.findByItemId(itemId)).thenReturn(List.of(recovery));
         assertEquals("recoverable", work.payload(item).tasks().getFirst().recoveryDisposition().state());
+        // The current snapshot is the latest saved one, not the row keyed by `attempts`.
+        task.setAttempts(5);
+        assertEquals("recoverable", work.payload(item).tasks().getFirst().recoveryDisposition().state());
+        when(recoveries.findByItemId(itemId)).thenReturn(List.of());
         task.setAttempts(0);
         assertEquals("normal", work.payload(item).tasks().getFirst().recoveryDisposition().state());
         verify(tasks, never()).save(any());

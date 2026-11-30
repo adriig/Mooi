@@ -194,9 +194,9 @@ async def _restart_clean_task(caller: Caller, project_id: UUID, item_id: UUID, t
                 raise ApiException.conflict("The task still has a registered session")
             # Only the session registry can establish that this reference is stale. Clear it through
             # the same durable runner operation before mic-mooi applies its structured eligibility.
+            # No recoveryState: the runner's verdict stays as it was, and the user's intent is not its to set.
             answer = await mooi.report_task(task_id, {
-                "status": "attention", "sessionId": None, "attempts": task["attempts"],
-                "report": task.get("report"), "recoveryState": (task.get("recoveryDisposition") or {}).get("state"),
+                "status": "attention", "sessionId": None, "attempts": task["attempts"], "report": task.get("report"),
             })
             _touch(item_id)
             _publish_item(caller.player_id, answer.get("item"))
@@ -1836,6 +1836,13 @@ def _clean_restart_pending(task: Json) -> bool:
     return bool((task.get("recoveryDisposition") or {}).get("restartPending"))
 
 
+async def _current_recovery(task: Json, segment: int | None = None) -> Json | None:
+    """The task's current snapshot exactly as mic-mooi resolves it (`snapshotAttempt`), never from `attempts`:
+    the runner advances `attempts` before the next session saves anything."""
+    attempt = (task.get("recoveryDisposition") or {}).get("snapshotAttempt")
+    return None if attempt is None else await _task_recovery(UUID(task["id"]), attempt, segment)
+
+
 async def _cleanup_discarded_recovery(item: Json, task: Json, player_id: UUID) -> None:
     # The API has already durably invalidated these attempts. Cleanup never changes eligibility
     # or removes the historical metadata, and is safe to repeat after a process restart.
@@ -2066,11 +2073,11 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
                     continue
                 if run.recovery_expected:
                     reason = live.detail or "The saved task state could not be restored"
-                    recovery = await _task_recovery(UUID(task["id"]), task["attempts"], task.get("segments", 0))
+                    recovery = await _current_recovery(task, task.get("segments", 0))
                     if recovery is not None:
                         reason = f"Recovery restore failed: {reason}"
                         try:
-                            await mooi.invalidate_task_recovery(UUID(task["id"]), task["attempts"], reason)
+                            await mooi.invalidate_task_recovery(UUID(task["id"]), recovery["attempt"], reason)
                         except Exception:
                             LOG.warning("Could not invalidate unrestorable snapshot for task %s",
                                         task["id"], exc_info=True)
@@ -2119,7 +2126,7 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
             tasks = item.get("tasks", tasks)
             continue
         _runs.pop(UUID(session_id), None)
-        recovery = await _task_recovery(UUID(task["id"]), task["attempts"], task.get("segments", 0))
+        recovery = await _current_recovery(task, task.get("segments", 0))
         if task["status"] in ("running", "attention"):
             blocker = (recovery or {}).get("reportedOutcome") == "blocked" or (
                 isinstance(task.get("qaReport"), dict)
@@ -2293,21 +2300,20 @@ async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, setti
     quota_wait = not clean_restart and str(task.get("report") or "").startswith(_QUOTA_WAIT)
     if not clean_restart and recovery is None and task.get("contextHandoff") in ("resume", "handoff"):
         source_segment = task.get("segments", 0) - (1 if task.get("contextHandoff") == "resume" else 0)
-        recovery = await _task_recovery(UUID(task["id"]), task["attempts"], source_segment)
+        recovery = await _current_recovery(task, source_segment)
         if recovery is None:
             await _report(task, "attention", report=_recovery_problem(None))
             return
     elif (not clean_restart and recovery is None
           and (quota_wait or not (task.get("qaOf") and task["status"] in ("planned", "queued")))):
-        source_attempt = task["attempts"] if quota_wait else max(0, task["attempts"] - 1)
-        discarded = (task.get("recoveryDisposition") or {}).get("discardedAttempt")
-        if discarded is not None and source_attempt <= discarded:
-            # Classify it as missing so an explicit clean restart is offered; mic-mooi keeps the
-            # historical discardedAttempt marker, and Retry still refuses to start from scratch.
+        disposition = task.get("recoveryDisposition") or {}
+        if disposition.get("snapshotAttempt") is None and disposition.get("discardedAttempt") is not None:
+            # mic-mooi never resolves a discarded attempt as current. Classify it as missing so an explicit
+            # clean restart is offered; Retry still refuses to start from scratch.
             await _report(task, "attention", report="No eligible recovery snapshot exists after the discarded attempt",
                           recovery_state="missing")
             return
-        recovery = await _task_recovery(UUID(task["id"]), source_attempt, task.get("segments", 0))
+        recovery = await _current_recovery(task, task.get("segments", 0))
         if quota_wait and recovery is None:
             await _report(task, "attention", report="Task recovery needs attention: no saved quota checkpoint")
             return

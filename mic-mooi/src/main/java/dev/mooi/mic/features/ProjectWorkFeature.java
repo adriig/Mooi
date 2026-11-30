@@ -5,6 +5,7 @@ import java.time.OffsetDateTime;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -448,6 +449,8 @@ public class ProjectWorkFeature {
         /** Derived recovery states whose evidence cannot be restored, so an explicit clean restart is allowed. */
         private static final Set<String> CLEAN_RESTARTABLE =
                 Set.of("missing", "invalid", "incomplete", "unrestorable", "discarded");
+        /** Runner verdicts on unusable evidence; they mirror {@link TaskProgress#recoveryState()}. */
+        private static final Set<String> RECOVERY_VERDICTS = Set.of("missing", "invalid", "incomplete", "unrestorable");
 
         private final WorkProjectRepository projects;
         private final WorkItemRepository items;
@@ -972,20 +975,17 @@ public class ProjectWorkFeature {
             if (task.getStatus() != TaskStatus.attention || task.getSessionId() != null) {
                 throw conflict("Clean restart requires a task in attention without a session");
             }
-            String disposition = task.getRecoveryDisposition();
-            if ("clean_restart".equals(disposition)) {
+            if (task.isCleanRestartPending()) {
                 throw conflict("Clean restart has already been accepted");
             }
-            // Same derived disposition the board shows: the runner's classification of a failed restore
-            // wins over the row's validity flag, and evidence of a discarded attempt is ineligible.
-            Map<UUID, TaskRecovery> current = new HashMap<>();
-            recoveries.findByTaskIdAndAttempt(taskId, task.getAttempts()).ifPresent(row -> current.put(taskId, row));
-            if (!CLEAN_RESTARTABLE.contains(recoveryDisposition(task, current).state())) {
+            // The very disposition the board and the runner read: one eligibility rule, computed here only.
+            if (!recoveryDisposition(task, recoveries.findByTaskId(taskId)).canRestartClean()) {
                 throw conflict("Clean restart is available only after recovery is classified as unusable");
             }
             // Persist invalidation in this transaction. Bundle cleanup belongs to the runner,
             // after this commit; historical metadata is retained for audit.
-            task.setRecoveryDisposition("clean_restart");
+            task.setCleanRestartPending(true);
+            task.setRecoveryVerdict(null);
             task.setDiscardedAttempt(task.getAttempts());
             task.setAttemptsBase(task.getAttempts());
             task.setStatus(TaskStatus.planned);
@@ -1171,14 +1171,10 @@ public class ProjectWorkFeature {
             task.setAttempts(Math.max(task.getAttempts(), progress.attempts()));
             // Consume explicit clean-start intent atomically with launch acceptance. Queues,
             // provisioning errors and stale/rejected launches must leave it durable for restart.
-            if ("clean_restart".equals(task.getRecoveryDisposition())
-                    && progress.status() == TaskStatus.running && progress.sessionId() != null) {
-                task.setRecoveryDisposition(null);
-            }
-            if (progress.status() == TaskStatus.running && progress.sessionId() != null
-                    && task.getRecoveryDisposition() != null
-                    && Set.of("missing", "invalid", "incomplete", "unrestorable").contains(task.getRecoveryDisposition())) {
-                task.setRecoveryDisposition(null);
+            // A launched session also supersedes the runner's verdict on the evidence it started from.
+            if (progress.status() == TaskStatus.running && progress.sessionId() != null) {
+                task.setCleanRestartPending(false);
+                task.setRecoveryVerdict(null);
             }
             if (progress.segments() != null) {
                 if (progress.segments() < task.getSegments()) {
@@ -1190,8 +1186,9 @@ public class ProjectWorkFeature {
                 task.setContextHandoff(progress.contextHandoff());
             }
             task.setReport(progress.report());
+            // The runner owns only its verdict; the user's clean-restart intent lives in its own column.
             if (progress.recoveryState() != null) {
-                task.setRecoveryDisposition(progress.recoveryState());
+                task.setRecoveryVerdict(progress.recoveryState());
             }
             if (progress.status() == TaskStatus.running && task.getQaOfId() != null
                     && !java.util.Objects.equals(previousSessionId, progress.sessionId())) {
@@ -1340,9 +1337,11 @@ public class ProjectWorkFeature {
         public TaskRecoveryPayload invalidateRecovery(UUID taskId, RecoveryInvalidation invalidation) {
             WorkTask task = tasks.findLockedById(taskId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
-            if (task.getAttempts() != invalidation.attempt() || task.getStatus() == TaskStatus.done
+            // Only the task's current snapshot (the one a restore reads) can be invalidated.
+            Integer current = currentRecovery(task, recoveries.findByTaskId(taskId)).map(TaskRecovery::getAttempt).orElse(null);
+            if (current == null || current != invalidation.attempt() || task.getStatus() == TaskStatus.done
                     || task.getStatus() == TaskStatus.cancelled) {
-                throw conflict("Recovery invalidation does not match an active task attempt");
+                throw conflict("Recovery invalidation does not match the task's current snapshot");
             }
             TaskRecovery row = recoveries.findLockedByTaskIdAndAttempt(taskId, invalidation.attempt())
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Recovery evidence not found"));
@@ -1920,26 +1919,43 @@ public class ProjectWorkFeature {
             // The caller persists the same collection in its normal transaction.
         }
 
-        private RecoveryDisposition recoveryDisposition(WorkTask task, Map<UUID, TaskRecovery> currentRecovery) {
-            boolean pending = "clean_restart".equals(task.getRecoveryDisposition());
+        /**
+         * The single definition of a task's current recovery snapshot, shared by the board, clean restart,
+         * invalidation and (through {@link RecoveryDisposition#snapshotAttempt()}) the runner: the latest saved
+         * snapshot of the task that was not explicitly discarded. It never derives from {@code attempts},
+         * which the runner may advance before the next session saves anything.
+         */
+        static Optional<TaskRecovery> currentRecovery(WorkTask task, Collection<TaskRecovery> rows) {
+            int discarded = task.getDiscardedAttempt() == null ? -1 : task.getDiscardedAttempt();
+            return rows.stream()
+                    .filter(row -> task.getId().equals(row.getTaskId()) && row.getAttempt() > discarded
+                            && row.getAttempt() <= task.getAttempts())
+                    .max(Comparator.comparingInt(TaskRecovery::getAttempt));
+        }
+
+        private RecoveryDisposition recoveryDisposition(WorkTask task, Collection<TaskRecovery> rows) {
+            Optional<TaskRecovery> current = currentRecovery(task, rows);
             String state;
-            if (task.getRecoveryDisposition() != null
-                    && Set.of("missing", "invalid", "incomplete", "unrestorable").contains(task.getRecoveryDisposition())) {
-                state = task.getRecoveryDisposition();
+            if (task.getRecoveryVerdict() != null && RECOVERY_VERDICTS.contains(task.getRecoveryVerdict())) {
+                // The runner's classification of a failed restore wins over the row's validity flag.
+                state = task.getRecoveryVerdict();
             } else if (task.getDiscardedAttempt() != null && task.getAttempts() <= task.getDiscardedAttempt()) {
                 state = "discarded";
-            } else if (task.getAttempts() == 0) {
-                state = "normal";
+            } else if (current.isEmpty()) {
+                state = task.getAttempts() == 0 ? "normal" : "missing";
             } else {
-                state = Optional.ofNullable(currentRecovery.get(task.getId()))
-                        .map(row -> row.isSnapshotValid() ? "recoverable" : "invalid").orElse("missing");
+                state = current.get().isSnapshotValid() ? "recoverable" : "invalid";
             }
-            return new RecoveryDisposition(state, pending, task.getDiscardedAttempt());
+            // A session reference may be stale: mic-sessions clears it before the route, which then requires none.
+            boolean canRestartClean = task.getStatus() == TaskStatus.attention && !task.isCleanRestartPending()
+                    && CLEAN_RESTARTABLE.contains(state);
+            return new RecoveryDisposition(state, task.isCleanRestartPending(), task.getDiscardedAttempt(),
+                    current.map(TaskRecovery::getAttempt).orElse(null), canRestartClean);
         }
 
         private ItemPayload toPayload(WorkItem item, List<WorkTask> all) {
-            Map<UUID, TaskRecovery> currentRecovery = recoveries.findCurrentByItemId(item.getId()).stream()
-                    .collect(Collectors.toMap(TaskRecovery::getTaskId, row -> row));
+            Map<UUID, List<TaskRecovery>> recoveryRows = recoveries.findByItemId(item.getId()).stream()
+                    .collect(Collectors.groupingBy(TaskRecovery::getTaskId));
             return new ItemPayload(item.getId(), item.getProjectId(), item.getKind(), item.getIssueNumber(),
                     item.getTitle(), item.getSpec(), item.getStatus(),
                     item.getStatus() == ItemStatus.paused ? item.getPauseReason() : null, item.getDependsOnId(),
@@ -1955,7 +1971,7 @@ public class ProjectWorkFeature {
                                             task.getEffort()),
                                      readAlternatives(task.getAlternatives()), task.isAutoMerge(), task.isTests(),
                                      task.getQaOfId(), task.getFixOfId(), task.getStatus(), task.getSessionId(),
-                                     task.getAttempts(), task.getAttemptsBase(), task.getReport(), recoveryDisposition(task, currentRecovery),
+                                     task.getAttempts(), task.getAttemptsBase(), task.getReport(), recoveryDisposition(task, recoveryRows.getOrDefault(task.getId(), List.of())),
                                      task.getSegments(), task.getStalledSegments(), task.getLastSnapshotRevision(), task.getContextHandoff(),
                                      readQaReport(task.getQaReport()),
                                      task.getFindingId(),
@@ -3115,9 +3131,13 @@ public class ProjectWorkFeature {
         @Column(name = "attempts_base", nullable = false)
         private int attemptsBase;
 
-        /** Null for legacy/normal tasks; clean_restart remains durable until launch acceptance. */
-        @Column(name = "recovery_disposition", length = 32)
-        private String recoveryDisposition;
+        /** The runner's verdict on unusable evidence (missing, invalid, incomplete, unrestorable); null otherwise. */
+        @Column(name = "recovery_verdict", length = 32)
+        private String recoveryVerdict;
+
+        /** The user's accepted clean restart, durable until launch acceptance; the runner never writes it. */
+        @Column(name = "clean_restart_pending", nullable = false)
+        private boolean cleanRestartPending;
 
         /** Permanent watermark: evidence at or before this attempt must never be restored. */
         @Column(name = "discarded_attempt")
@@ -3273,9 +3293,8 @@ public class ProjectWorkFeature {
 
     public interface TaskRecoveryRepository extends JpaRepository<TaskRecovery, UUID> {
 
-        @Query("select recovery from WorkTaskRecovery recovery, WorkTask task where recovery.taskId = task.id "
-                + "and task.itemId = :itemId and recovery.attempt = task.attempts")
-        List<TaskRecovery> findCurrentByItemId(@Param("itemId") UUID itemId);
+        /** Every snapshot row of an item; {@link WorkService#currentRecovery} picks each task's current one. */
+        List<TaskRecovery> findByItemId(UUID itemId);
 
         Optional<TaskRecovery> findByTaskIdAndAttempt(UUID taskId, int attempt);
 
@@ -3730,7 +3749,12 @@ public class ProjectWorkFeature {
                                OffsetDateTime startedAt, OffsetDateTime finishedAt) {
     }
 
-    public record RecoveryDisposition(String state, boolean restartPending, Integer discardedAttempt) { }
+    /**
+     * {@code snapshotAttempt}: attempt of the task's current recovery snapshot (null when none), the only
+     * attempt the runner restores from. {@code canRestartClean}: the sole clean-restart eligibility rule.
+     */
+    public record RecoveryDisposition(String state, boolean restartPending, Integer discardedAttempt,
+                                      Integer snapshotAttempt, boolean canRestartClean) { }
 
     /** {@code pauseReason}: why the runner paused the item on its own; null for the player's own pause. */
     public record ItemPayload(UUID id, UUID projectId, ItemKind kind, Integer issueNumber, String title, String spec,

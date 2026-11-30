@@ -1,0 +1,19 @@
+databaseChangeLog:
+  - changeSet:
+      id: 071-work-task-recovery-verdict
+      author: mooi
+      # recovery_disposition mixed the user's clean-restart intent with the runner's verdict. Split them,
+      # keeping every existing value: 'clean_restart' becomes the intent flag, the rest stays the verdict.
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE work_tasks ADD COLUMN IF NOT EXISTS clean_restart_pending boolean NOT NULL DEFAULT false;
+              ALTER TABLE work_tasks RENAME COLUMN recovery_disposition TO recovery_verdict;
+              UPDATE work_tasks SET clean_restart_pending = true, recovery_verdict = NULL
+                WHERE recovery_verdict = 'clean_restart';
+      rollback:
+        - sql:
+            sql: |
+              ALTER TABLE work_tasks RENAME COLUMN recovery_verdict TO recovery_disposition;
+              UPDATE work_tasks SET recovery_disposition = 'clean_restart' WHERE clean_restart_pending;
+              ALTER TABLE work_tasks DROP COLUMN clean_restart_pending;

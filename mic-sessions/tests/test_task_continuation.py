@@ -136,7 +136,8 @@ class TaskContinuationTest(unittest.IsolatedAsyncioTestCase):
         task = {"id": str(self.run.task_id), "key": "task", "title": "Task", "status": "running",
                 "sessionId": str(uuid4()), "attempts": 0, "attemptsBase": 0, "qaOf": None, "dependsOn": [],
                 "autoMerge": True, "segments": durable["segments"], "stalledSegments": durable["stalledSegments"],
-                "lastSnapshotRevision": durable["lastSnapshotRevision"], "contextHandoff": durable["contextHandoff"]}
+                "lastSnapshotRevision": durable["lastSnapshotRevision"], "contextHandoff": durable["contextHandoff"],
+                "recoveryDisposition": {"state": "recoverable", "snapshotAttempt": 0}}
         self.item.update(status="paused", tasks=[task])
         recovery = {"taskId": task["id"], "attempt": 0, "segment": 0, "snapshotValid": True, "branch": "factory/task",
                     "baseCommit": "a" * 40, "snapshotRevision": revision("1"), "files": ["app.py"]}

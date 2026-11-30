@@ -145,3 +145,5 @@ databaseChangeLog:
       file: db/changelog/changes/069-analytics-geo-suggestion-acceptances.yaml
   - include:
       file: db/changelog/changes/070-work-change-request-attention.yaml
+  - include:
+      file: db/changelog/changes/071-work-task-recovery-verdict.yaml

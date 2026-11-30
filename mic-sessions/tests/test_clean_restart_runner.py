@@ -68,7 +68,7 @@ class CleanRestartRunnerTest(unittest.IsolatedAsyncioTestCase):
 
     def ordinary(self, **changes):
         self.task["recoveryDisposition"] = {"state": "recoverable", "restartPending": False,
-                                             "discardedAttempt": None}
+                                             "discardedAttempt": None, "snapshotAttempt": 4}
         self.task.update(attempts=5, **changes)
 
     async def test_clean_launch_ignores_even_supplied_old_recovery_and_explains_user_choice(self):
@@ -203,7 +203,7 @@ class CleanRestartRunnerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_quota_resume_uses_current_attempt_snapshot(self):
         self.ordinary(status="queued", report=factory._QUOTA_WAIT + " later")
-        self.recovery["attempt"] = 5
+        self.recovery["attempt"] = self.task["recoveryDisposition"]["snapshotAttempt"] = 5
         await self.launch()
         self.fetch.assert_awaited_once_with(UUID(self.task["id"]), 5)
         self.assertEqual(self.open.call_args.kwargs["recovery"]["attempt"], 5)
@@ -214,6 +214,7 @@ class CleanRestartRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.ordinary(status="running", sessionId=str(uuid4()), contextHandoff="handoff", segments=2,
                       lastSnapshotRevision="a" * 40)
         self.recovery.update(attempt=5, segment=2)
+        self.task["recoveryDisposition"]["snapshotAttempt"] = 5
         await self.advance()
         self.assertEqual(self.task["attempts"], 5)
         self.assertEqual(self.task["segments"], 3)
