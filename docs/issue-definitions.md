@@ -35,6 +35,24 @@ aceptación de propuestas ni operaciones de GitHub Issues. Las herramientas de e
 se rechazan por separado. Un rechazo identifica los comandos permitidos para que el agente pueda
 corregir la operación; no se solicita elevación de privilegios.
 
+El filtro de lectura usa listas cerradas de flags por ejecutable, nunca una lista negra: cualquier flag
+no listado, la forma `--opcion=valor` y los flags cortos agrupados (salvo en `ls`, `cat` y `file`, cuyos
+flags son todos interruptores inocuos) se rechazan, y los valores van como argumento separado.
+
+- `sed [-n|--quiet|--silent] 'N[,M]p' [RUTAS]`: cualquier otro argumento que empiece por `-` (`-i`,
+  `--in-place`, `-f`, `-e`, `-s`, `-E`, `-ni`...) se rechaza, también tras la expresión.
+- `rg`: interruptores de lectura (`-n`, `-i`, `-S`, `-s`, `-w`, `-x`, `-F`, `-l`, `-c`, `-o`, `-v`,
+  `--files`, `--hidden`, `--no-ignore`, `--no-heading`...), `-g/--glob/--iglob GLOB`,
+  `-t/--type/-T/--type-not TIPO` y `-A/-B/-C/-m/-d N`. El patrón se indica con `-e/--regexp PATRÓN`
+  (repetible) o es el primer operando; con `--files` no hay patrón. Quedan fuera, entre otros, `-f/--file`,
+  `--pre`, `--pre-glob`, `--ignore-file`, `--type-add`, `-L/--follow`, `-z` y `--config-path`.
+- `head`/`tail`: solo `-n`/`--lines` y `-c`/`--bytes` con valor numérico (`+N`/`-N` admitidos).
+- `cat [-nbAEsTv]`, `ls [-laAhR1dFtrSip]`, `file [-b|-i|--mime-type...]` y `pwd [-L|-P]` sin operandos.
+
+Toda ruta final (también tras `--`) debe ser relativa, sin `..` ni `~`, y resolverse dentro del checkout
+con symlinks incluidos; `-` solo se admite como stdin en `rg`, `sed`, `head`, `tail` y `cat`. Globs,
+llaves y tildes sin comillas se rechazan porque el shell los expandiría a argumentos no validados.
+
 Los cinco adaptadores reenvían el checkout de su sesión al evaluar comandos; los dos adaptadores
 Claude también inicializan el prefijo API desde las instrucciones de Define. Si falta el checkout,
 las lecturas se rechazan sin recurrir al directorio del servicio; si falta el prefijo, las peticiones
