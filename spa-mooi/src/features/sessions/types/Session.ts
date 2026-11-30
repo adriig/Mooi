@@ -26,6 +26,7 @@ export interface Session {
   baseBranch: string;
   status: SessionStatus;
   detail: string | null;
+  quotaResetsAt?: number | null;
   createdAt: string;
   updatedAt: string;
   lastSeq: number;

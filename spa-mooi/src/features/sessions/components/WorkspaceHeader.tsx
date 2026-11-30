@@ -6,6 +6,7 @@ import { DeployButton } from '@/features/sessions/components/deploy/DeployButton
 import { MergeButton } from '@/features/sessions/components/merge/MergeButton';
 import { SessionActionsMenu } from '@/features/sessions/components/SessionActionsMenu';
 import { SessionAccountIdentity } from '@/features/sessions/components/SessionAccountIdentity';
+import { SessionStatusBadge } from '@/features/sessions/components/SessionStatusBadge';
 import { WorkspaceCompactTitle } from '@/features/sessions/components/WorkspaceCompactTitle';
 import { WorkspacePathLabel } from '@/features/sessions/components/WorkspacePathLabel';
 import { useDeployControl } from '@/features/sessions/hooks/useDeployControl';
@@ -58,6 +59,7 @@ export const WorkspaceHeader = ({ project, session, back, deployEnabled, onClose
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
+        <span className="hidden w-36 sm:block"><SessionStatusBadge status={session.status} deployment={session.deployment.state} quotaResetsAt={session.quotaResetsAt} /></span>
         <span className="hidden max-w-36 border-r border-line pr-3 sm:block"><SessionAccountIdentity session={session} /></span>
         {session.kind === 'definition' ? null : <MergeButton key={`merge-${session.id}`} session={session} disabled={closeBusy} onCloseSession={onClose} closeBusy={closeBusy} />}
         {deploy ? <DeployButton control={deploy} /> : null}

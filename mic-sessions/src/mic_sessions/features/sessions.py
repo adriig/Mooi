@@ -62,6 +62,7 @@ from mic_sessions.shared.agents import (
     RECOVERABLE_DETAIL,
     STATUS_COMPACTING,
     STATUS_FAILED,
+    STATUS_LIMITED,
     STATUS_PROVISIONING,
     STATUS_READY,
     STATUS_WAITING,
@@ -643,6 +644,7 @@ class SessionPayload(BaseModel):
     baseBranch: str
     status: str
     detail: str | None
+    quotaResetsAt: float | None = None
     createdAt: datetime
     updatedAt: datetime
     lastSeq: int
@@ -907,6 +909,8 @@ class Session:
     # The provider adapter the agent runs on, fixed for the session's lifetime ("" is the default).
     adapter: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
+    quota_resets_at: float | None = None
+    quota_exhausted: bool = False
     closing: bool = False
     turn_id: str | None = None
     pending: PendingInfo | None = None
@@ -952,6 +956,7 @@ class Session:
             baseBranch=self.base_branch,
             status=self.status,
             detail=self.detail,
+            quotaResetsAt=self.quota_resets_at,
             createdAt=self.created_at,
             updatedAt=self.updated_at,
             lastSeq=self.log.last_seq,
@@ -1188,9 +1193,15 @@ def record(session: Session, type_: str, data: dict[str, Any]) -> Event:
         session.usage = {**session.usage, **{key: data[key] for key in ("context", "quota") if key in data}}
         if isinstance(data.get("quota"), dict):
             session.usage["quota"] = {**(previous_quota or {}), **data["quota"]}
+    elif type_ == "error" and data.get("code") == "quota_exhausted":
+        session.quota_exhausted = True
+        session.quota_resets_at = data.get("resetsAt")
     elif type_ == EVENT_SESSION_STATUS:
         session.status = str(data.get("status") or session.status)
         session.detail = data.get("detail")
+        if session.status != STATUS_LIMITED:
+            session.quota_exhausted = False
+            session.quota_resets_at = None
         if session.status in (STATUS_FAILED, "closed"):
             session.interactions.clear()
             session.pending = None
@@ -1207,7 +1218,20 @@ def record(session: Session, type_: str, data: dict[str, Any]) -> Event:
         session.status = STATUS_WAITING if remaining else STATUS_WORKING
         session.pending = PendingInfo(remaining["kind"], remaining["requestId"]) if remaining else None
     elif type_ == EVENT_TURN_RESULT:
-        session.status = STATUS_READY
+        terminal_reason = data.get("terminalReason")
+        session.status = (STATUS_LIMITED if session.quota_exhausted else
+                          STATUS_FAILED if terminal_reason == "error" else STATUS_READY)
+        if session.status == STATUS_LIMITED:
+            try:
+                reset = datetime.fromtimestamp(session.quota_resets_at, UTC).isoformat() if session.quota_resets_at is not None else None
+            except (OverflowError, OSError, ValueError):
+                reset = None
+            session.detail = (f"Sin cuota / Limit reached. Resets at {reset}." if reset else
+                              "Sin cuota / Limit reached. Send again to retry when the quota resets.")
+        elif session.status == STATUS_FAILED:
+            session.detail = "The provider could not complete the turn. Retry or check the provider account."
+        else:
+            session.detail = None
         session.pending = None
         session.interactions.clear()
         session.turn_id = None
@@ -1993,7 +2017,7 @@ def _validate_message(session: Session, body: SendMessageRequest) -> None:
 
 def _accepts_message(session: Session) -> bool:
     """The agent is free for a new turn: no turn, question, compaction or deployment start is running."""
-    return session.status == STATUS_READY and not session.closing and session.deployment.state != "starting"
+    return session.status in (STATUS_READY, STATUS_LIMITED) and not session.closing and session.deployment.state != "starting"
 
 
 async def _store_images(session: Session, body: SendMessageRequest) -> list[images.Image]:
@@ -2063,7 +2087,7 @@ async def unqueue_message(
         _touch(session)
 
 
-_QUEUE_STATUSES = (STATUS_READY, STATUS_WORKING, STATUS_WAITING, STATUS_COMPACTING)
+_QUEUE_STATUSES = (STATUS_READY, STATUS_WORKING, STATUS_WAITING, STATUS_COMPACTING, STATUS_LIMITED)
 
 
 def _publish_queue(session: Session) -> None:

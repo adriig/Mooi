@@ -9,9 +9,10 @@ import { cn } from '@/shared/utils/cn';
 interface SessionStatusBadgeProps {
   status: SessionStatus;
   deployment?: DeploymentState;
+  quotaResetsAt?: number | null;
 }
 
-export const SessionStatusBadge = ({ status, deployment }: SessionStatusBadgeProps) => {
+export const SessionStatusBadge = ({ status, deployment, quotaResetsAt }: SessionStatusBadgeProps) => {
   const display = sessionDisplayStatus(status, deployment);
   const tone = sessionStatusTone(display);
 
@@ -23,7 +24,9 @@ export const SessionStatusBadge = ({ status, deployment }: SessionStatusBadgePro
       )}
     >
       <StatusDot tone={tone} pulse={sessionStatusPulses(display)} />
-      {sessionStatusLabel(display)}
+      {display === 'limited' && quotaResetsAt
+        ? `${sessionStatusLabel(display)} · ${new Date(quotaResetsAt * 1000).toLocaleTimeString()}`
+        : sessionStatusLabel(display)}
     </span>
   );
 };

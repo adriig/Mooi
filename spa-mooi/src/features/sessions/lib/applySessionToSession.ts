@@ -60,8 +60,18 @@ export const applySessionToSession = (session: Session, event: SessionEvent): Se
     patch.usage = { ...session.usage, context: null };
     patch.deploymentSetup = null;
   } else if (type === 'turn.result') {
-    patch.status = 'ready';
+    patch.status = session.status === 'limited' ? 'limited'
+      : data.terminalReason === 'error' ? 'failed' : 'ready';
+    if (data.terminalReason === 'error') patch.recoverable = true;
     patch.pending = null;
+  } else if (type === 'error' && data.code === 'quota_exhausted') {
+    patch.status = 'limited';
+    patch.quotaResetsAt = typeof data.resetsAt === 'number' ? data.resetsAt : null;
+    patch.detail = typeof data.resetsAt === 'number'
+      ? `Sin cuota. Se restablece ${new Date(data.resetsAt * 1000).toLocaleString()}.`
+      : 'Sin cuota. Puedes enviar otro mensaje para reintentar cuando se restablezca el límite.';
+  } else if (type === 'session.status' && data.status !== 'limited') {
+    patch.quotaResetsAt = null;
   }
 
   return { ...session, ...patch };

@@ -2914,7 +2914,8 @@ def _on_session_event(session: Session, type_: str, data: Json) -> None:
         if type_ == "message.user":
             run.stalled_segments = 0  # The user stepped in: count turns without progress afresh.
         _background(_set_status(run, "running", None))
-    elif type_ == EVENT_SESSION_STATUS and data.get("status") == STATUS_FAILED:
+    elif ((type_ == EVENT_SESSION_STATUS and data.get("status") == STATUS_FAILED)
+          or (type_ == EVENT_TURN_RESULT and data.get("terminalReason") == "error")):
         _background(_set_status(run, "attention", "Its session failed: reconnect it from the session page"))
     elif type_ == EVENT_MERGE_COMPLETED:
         commit = data.get("commit")

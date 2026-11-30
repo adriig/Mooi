@@ -149,8 +149,9 @@ export const ChatComposer = ({
   }, [blocked, finish]);
   const activeTurn = status === 'working' || status === 'waiting';
   // The agent is busy: whatever the user sends now waits in the queue for its turn.
-  const queueing = !blocked && (activeTurn || status === 'compacting' || deploying);
-  const queueHint = status === 'compacting' ? 'Compacting context… Messages you send now wait in the queue.'
+  const queueing = !blocked && (activeTurn || status === 'compacting' || status === 'limited' || deploying);
+  const queueHint = status === 'limited' ? 'Sin cuota / Limit reached. Messages you send now are queued; sending again retries the oldest message.'
+    : status === 'compacting' ? 'Compacting context… Messages you send now wait in the queue.'
     : deploying && !activeTurn ? 'Deployment in progress. Messages you send now wait in the queue until it finishes.' : null;
   const imagesReason = modelOptions.find((option) => option.id === model)?.images === false
     ? 'The selected model does not accept images' : null;
