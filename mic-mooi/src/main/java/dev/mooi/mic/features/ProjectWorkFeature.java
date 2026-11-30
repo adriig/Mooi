@@ -1476,7 +1476,7 @@ public class ProjectWorkFeature {
                         WorkTask fix = new WorkTask();
                         fix.setId(UUID.randomUUID());
                         fix.setItemId(item.getId());
-                        fix.setKey(uniqueKey(("fix-" + tested.getKey() + "-" + keySuffix).substring(0, 64), existingKeys));
+                        fix.setKey(fixKey(tested.getKey(), keySuffix, existingKeys));
                         existingKeys.add(fix.getKey());
                         fix.setTitle(requireText("Fix: " + finding.title(), "title"));
                         fix.setCategory(TaskCategory.dev);
@@ -1986,6 +1986,23 @@ public class ProjectWorkFeature {
                 slug = "task";
             }
             return slug.length() > 48 ? slug.substring(0, 48).replaceAll("-+$", "") : slug;
+        }
+
+        /** Fix task key bounded to the key column; trims the tested key, never the deterministic suffix. */
+        private static String fixKey(String testedKey, String keySuffix, Set<String> taken) {
+            return fitFixKey(testedKey, "-" + keySuffix, taken);
+        }
+
+        private static String fitFixKey(String testedKey, String tail, Set<String> taken) {
+            for (int n = 1; ; n++) {
+                String counter = n == 1 ? "" : "-" + n;
+                int room = 64 - "fix-".length() - tail.length() - counter.length();
+                String head = testedKey.length() > room ? testedKey.substring(0, Math.max(room, 0)) : testedKey;
+                String candidate = "fix-" + head + tail + counter;
+                if (!taken.contains(candidate)) {
+                    return candidate;
+                }
+            }
         }
 
         private static String uniqueKey(String key, Set<String> taken) {
