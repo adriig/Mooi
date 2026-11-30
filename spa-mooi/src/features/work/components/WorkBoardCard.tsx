@@ -30,6 +30,7 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
   const [reviewing, setReviewing] = useState(false);
   const definitionSession = useSessionsStore((state) => state.sessions.find((session) => session.projectId === project.id
     && session.kind === 'definition' && session.definitionIssueNumber === entry.issue?.number && session.status !== 'closed'));
+  const activeDefinitionSession = definitionSession && definitionSession.status !== 'failed' ? definitionSession : null;
   const definition = useIssueDefinition(project.id, entry.issue?.number ?? 0, entry.column === 'new' && Boolean(entry.issue));
   const pendingProposal = Boolean(definition.definition?.proposal
     && definition.definition.proposal.proposalId !== definition.definition.accepted?.proposalId);
@@ -60,7 +61,12 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
     <div>
     <WorkCard entry={entry} projectName={project.name} repository={project.fullName} busy={busy || defining} onOpen={onOpen} onViewBoard={onViewBoard}
       onStart={() => { void start(); }}
-      onDefine={() => { void define(); }} onReviewProposal={() => setReviewing(true)}
+      onDefine={() => { void define(definitionSession?.status === 'failed'); }}
+      onOpenDefinition={() => {
+        if (activeDefinitionSession) navigate(sessionPath(activeDefinitionSession.projectId, activeDefinitionSession.id), { state: backLinkState({ to: '/todos', label: 'Planification' }) });
+      }}
+      definitionStatus={entry.issue?.hasProposal ? null : activeDefinitionSession ? 'defining' : definitionSession?.status === 'failed' ? 'failed' : null}
+      onReviewProposal={() => setReviewing(true)}
       onPause={() => { if (entry.item) void run(() => pauseWorkItem(project.id, entry.item!.id)); }} />
     {entry.item?.tasks.filter(canRestartTaskClean).map((task) => (
       <div key={task.id} className="flex flex-wrap items-center gap-2 px-1.5">
@@ -79,8 +85,9 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
       busy={definition.busy || defining} error={definition.error} onAccept={(proposalId) => { void definition.accept(proposalId); }}
       onReopen={(proposalId) => { void reopen(proposalId); }} onDefine={() => { setReviewing(false); void define(true); }}
       onClose={() => { setReviewing(false); definition.clearError(); }} /> : null}
-    {definitionSession ? <p role="status" className="mx-1.5 text-xs text-info">{definitionSession.status === 'failed' ? 'Definition failed; reopen to retry.' : 'Defining issue…'}</p>
-      : pendingProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p> : null}
+    {!entry.issue?.hasProposal ? pendingProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p>
+      : definitionSession?.status === 'failed' ? <p role="status" className="mx-1.5 text-xs text-danger">Definition failed; retry to reopen the session.</p>
+        : activeDefinitionSession ? <p role="status" className="mx-1.5 text-xs text-info">Defining issue…</p> : null : null}
     {defineError ? <div role="alert" className="mt-1 flex items-center justify-between gap-2 rounded-control bg-danger-soft px-2 py-1.5 text-xs text-danger">
       <span>{defineError}</span><button type="button" className="font-semibold underline" onClick={() => { void define(); }}>Retry</button>
     </div> : null}

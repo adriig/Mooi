@@ -25,12 +25,14 @@ interface WorkCardProps {
   onStart: () => void;
   onPause: () => void;
   onDefine?: () => void;
+  onOpenDefinition?: () => void;
+  definitionStatus?: 'defining' | 'failed' | null;
   onReviewProposal?: () => void;
   onViewBoard?: () => void;
 }
 
 /** One feature, defect or debt on the board: what it is, how far it got, where it stands and its run control. */
-export const WorkCard = ({ entry, projectName, repository, busy, onOpen, onStart, onPause, onDefine, onReviewProposal, onViewBoard }: WorkCardProps) => {
+export const WorkCard = ({ entry, projectName, repository, busy, onOpen, onStart, onPause, onDefine, onOpenDefinition, definitionStatus, onReviewProposal, onViewBoard }: WorkCardProps) => {
   const kind = WORK_KINDS[entry.kind];
   const Icon = kind.icon;
   const tasks = entry.item?.tasks ?? [];
@@ -140,9 +142,9 @@ export const WorkCard = ({ entry, projectName, repository, busy, onOpen, onStart
       ) : null}
       {entry.column === 'new' ? (
         <div className="flex justify-end gap-2 px-1">
-          <Button size="sm" variant={entry.issue?.hasProposal ? 'secondary' : 'brand'} disabled={busy}
-            onClick={entry.issue?.hasProposal ? onReviewProposal : onDefine}>
-            <FileCheck2 className="size-4" /> {entry.issue?.hasProposal ? 'Validate' : 'Define'}
+          <Button size="sm" variant={entry.issue?.hasProposal || definitionStatus === 'defining' ? 'secondary' : 'brand'} disabled={busy}
+            onClick={entry.issue?.hasProposal ? onReviewProposal : definitionStatus === 'defining' ? onOpenDefinition : onDefine}>
+            <FileCheck2 className="size-4" /> {entry.issue?.hasProposal ? 'Validate' : definitionStatus === 'defining' ? 'Defining' : definitionStatus === 'failed' ? 'Retry definition' : 'Define'}
           </Button>
         </div>
       ) : null}
