@@ -31,6 +31,8 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
   const definitionSession = useSessionsStore((state) => state.sessions.find((session) => session.projectId === project.id
     && session.kind === 'definition' && session.definitionIssueNumber === entry.issue?.number && session.status !== 'closed'));
   const definition = useIssueDefinition(project.id, entry.issue?.number ?? 0, entry.column === 'new' && Boolean(entry.issue));
+  const pendingProposal = Boolean(definition.definition?.proposal
+    && definition.definition.proposal.proposalId !== definition.definition.accepted?.proposalId);
   const start = async () => {
     const item = entry.item ?? (entry.issue ? await run(() => ensureIssueItem(project.id, entry.issue!.number)) : null);
     if (item) await run(() => startWorkItem(project.id, item.id));
@@ -78,7 +80,7 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
       onReopen={(proposalId) => { void reopen(proposalId); }} onDefine={() => { setReviewing(false); void define(true); }}
       onClose={() => { setReviewing(false); definition.clearError(); }} /> : null}
     {definitionSession ? <p role="status" className="mx-1.5 text-xs text-info">{definitionSession.status === 'failed' ? 'Definition failed; reopen to retry.' : 'Defining issue…'}</p>
-      : definition.definition?.proposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p> : null}
+      : pendingProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p> : null}
     {defineError ? <div role="alert" className="mt-1 flex items-center justify-between gap-2 rounded-control bg-danger-soft px-2 py-1.5 text-xs text-danger">
       <span>{defineError}</span><button type="button" className="font-semibold underline" onClick={() => { void define(); }}>Retry</button>
     </div> : null}
