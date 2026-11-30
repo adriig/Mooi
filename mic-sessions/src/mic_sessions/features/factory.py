@@ -1566,6 +1566,9 @@ _callers: dict[UUID, Caller] = {}
 _credentials: dict[UUID, str] = {}
 CREDENTIAL_REVOKED = "Factory credential revoked: press Resume"
 _tasks: set[asyncio.Task[None]] = set()
+# Tasks whose launch could not be saved, by task id: the close of the session opened for them. They do
+# not launch again until it finished, so a task never has two live sessions.
+_abandoned_launches: dict[UUID, asyncio.Task[None]] = {}
 _runner_task: asyncio.Task[None] | None = None
 _wake_event: asyncio.Event | None = None
 _last_recovery_cleanup = 0.0
@@ -1676,10 +1679,11 @@ def _current(run: TaskRun) -> bool:
     return _runs.get(run.session_id) is run
 
 
-def _background(coro: Coroutine[Any, Any, None]) -> None:
+def _background(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
     task = asyncio.create_task(coro)
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+    return task
 
 
 class CredentialRevoked(ApiException):
@@ -2154,7 +2158,7 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
     if await _advance_changes(item, caller, player_id, settings, session_limits):
         return
     ready = [task for task in tasks if task["status"] in ("planned", "queued", "review", "merging")
-             and not task.get("sessionId")
+             and not task.get("sessionId") and UUID(task["id"]) not in _abandoned_launches
              and all(dependency in done for dependency in task["dependsOn"])]
     for task in ready:
         if not await _has_room(caller, player_id, session_limits):
@@ -2334,10 +2338,26 @@ async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, setti
     if task["status"] in ("planned", "queued"):
         run_task["qaReport"] = None
     run = _adopt(item, run_task, session, player_id, settings, recovery=recovery)
-    updated = await _report(run, launch_status, session_id=session.id, attempts=task["attempts"],
-                            assignment=assignment,
-                            report=(f"Resuming saved progress: {_handoff_text(recovery.get('summary') or recovery.get('nextStep') or 'restored task state')}"
-                                    if recovery else None))
+    try:
+        updated = await _report(run, launch_status, session_id=session.id, attempts=task["attempts"],
+                                assignment=assignment,
+                                report=(f"Resuming saved progress: {_handoff_text(recovery.get('summary') or recovery.get('nextStep') or 'restored task state')}"
+                                        if recovery else None))
+    except Exception:
+        # mic-mooi did not confirm the launch (timeout, 5xx): the task keeps its previous state without
+        # a session, so drop this one and let a later tick launch it once, after this close finished.
+        LOG.exception("Work item %s could not save the launch of task %s in session %s; closing it",
+                      item["id"], task["key"], session.id)
+        task_id = UUID(task["id"])
+        closing = _abandoned_launches[task_id] = await _close(run)
+
+        def closed(done: asyncio.Task[None]) -> None:
+            if _abandoned_launches.get(task_id) is done:
+                del _abandoned_launches[task_id]
+            wake()
+
+        closing.add_done_callback(closed)
+        return
     saved = next((row for row in updated.get("tasks", []) if row["id"] == task["id"]), {})
     if saved.get("sessionId") != str(session.id):
         # Closure can race another service's write: explicitly close a session whose launch was rejected.
@@ -3433,9 +3453,9 @@ async def _finish(run: TaskRun, report: str, *, merge_sha: str | None = None) ->
             await _synced_issues(caller, run.project_id)
 
 
-async def _close(run: TaskRun) -> None:
+async def _close(run: TaskRun) -> asyncio.Task[None]:
     _runs.pop(run.session_id, None)
-    _background(sessions.close_session(run.session_id))
+    return _background(sessions.close_session(run.session_id))
 
 
 async def _close_failed(session_id: UUID) -> None:
