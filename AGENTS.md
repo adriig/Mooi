@@ -153,7 +153,7 @@ Each project plans and builds its work as a software factory: agents design it, 
   feature, depending on the previous entry or on Fundaciones, reading the real code and the design
   documents. Every later feature, from the roadmap or not, reads `docs/VISION.md`, `docs/ARCHITECTURE.md`
   and `docs/DECISIONS.md` first when they exist, and respects their decisions or proposes changing them
-  explicitly. Contract: `docs/project-definitions.md`.
+  explicitly. Contract: `docs/project-definitions.md` (symlink to the packaged resource in `mic-sessions`).
 - **Tasks** belong to one feature and carry a title, a category, a description, acceptance criteria, the
   provider, account, model and effort to run with, **auto-merge** (on or off) and **tests** (on or off),
   all prefilled by the orchestrator and editable. Dependencies are blocking and stay inside the feature.

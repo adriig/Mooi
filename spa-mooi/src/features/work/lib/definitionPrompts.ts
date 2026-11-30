@@ -2,10 +2,10 @@ import type { ProjectDefinition } from '@/features/work/types/ProjectDefinition'
 
 /** First message of a project-definition session: the agent reads the contract and converses with the user. */
 export const defineProjectMessage = (projectName: string, definition: ProjectDefinition | null): string => [
-  `Define the project ${projectName} as a whole before any feature is designed, following docs/project-definitions.md.`,
+  `Define the project ${projectName} as a whole before any feature is designed,.`,
   '',
   'Work as the definition agent:',
-  '1. Read the contract in docs/project-definitions.md and the repository as it is (README, AGENTS.md, existing code and docs).',
+  '1. Read the proposal contract in the `contract` field of GET /sessions/{sessionId}/work/agent/definition and the repository as it is (README, AGENTS.md, existing code and docs).',
   '2. Converse with me: problem, users, closed scope and what is out of scope, stack, components, data, integrations, global decisions (including the tests policy) and an ordered roadmap of features.',
   '3. Save each revision with PUT /sessions/{sessionId}/work/agent/definition/proposal (vision, architecture, decisions, roadmap and a complete foundations FeatureDraft for Feature 0: Fundaciones). Read the current one first with GET /sessions/{sessionId}/work/agent/definition and send its proposalId as previousProposalId.',
   '4. Do not register features, change the repository or accept the proposal: only I accept it, from Planification. Fundaciones must hold the docs task, the technical base tasks and, for web applications, the infra task that follows the Deploy brief with tests on.',
