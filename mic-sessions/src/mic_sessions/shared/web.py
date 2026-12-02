@@ -43,10 +43,11 @@ class ApiError(BaseModel):
 class ApiException(Exception):
     """The one exception every feature raises to fail a request with a specific status."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, correlation_id: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        self.correlation_id = correlation_id
 
     @classmethod
     def bad_request(cls, message: str) -> ApiException:
@@ -73,14 +74,15 @@ class ApiException(Exception):
         return cls(status.HTTP_502_BAD_GATEWAY, message)
 
 
-def _build(status_code: int, message: str, request: Request, issues: list[FieldIssue] | None = None) -> JSONResponse:
+def _build(status_code: int, message: str, request: Request, issues: list[FieldIssue] | None = None,
+           correlation_id: str | None = None) -> JSONResponse:
     body = ApiError(
         timestamp=datetime.now(UTC),
         status=status_code,
         error=HTTPStatus(status_code).phrase,
         message=message,
         path=request.url.path,
-        correlationId=correlation_id_var.get(),
+        correlationId=correlation_id or correlation_id_var.get(),
         issues=issues or [],
     )
     return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
@@ -117,7 +119,7 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(ApiException)
     async def on_api_exception(request: Request, exc: ApiException) -> JSONResponse:
-        return _build(exc.status_code, exc.message, request)
+        return _build(exc.status_code, exc.message, request, correlation_id=exc.correlation_id)
 
     @app.exception_handler(RequestValidationError)
     async def on_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

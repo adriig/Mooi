@@ -2793,7 +2793,9 @@ public class ProjectWorkFeature {
             }
             validate(proposal);
             row.setProposal(json.writeValueAsString(proposal));
-            row = definitions.save(row);
+            // The first proposal creates its parent row. Flush it before the immutable revision so
+            // the revision's FK is valid on every database and the pair commits as one transaction.
+            row = definitions.saveAndFlush(row);
             saveProposal(row, proposal);
             return new ProjectDefinitionResult(payload(row), List.of());
         }

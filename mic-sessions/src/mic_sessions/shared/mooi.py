@@ -92,19 +92,29 @@ def _service_headers(caller: Caller | None) -> dict[str, str]:
 
 
 def _raise_for_status(response: httpx.Response, not_found_message: str) -> None:
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    correlation_id = response.headers.get(CORRELATION_ID_HEADER) or body.get("correlationId")
     if response.status_code >= 400:
         _log_upstream_failure(response.request.method, str(response.request.url), response.status_code)
     if response.status_code == 404:
-        raise ApiException.not_found(not_found_message)
+        raise ApiException(404, not_found_message, correlation_id)
     if 400 <= response.status_code < 500:
-        message = not_found_message
-        try:
-            message = response.json().get("message") or message
-        except ValueError:
-            pass
-        raise ApiException(response.status_code, message)
+        message = body.get("message") or not_found_message
+        issues = body.get("issues") or []
+        if issues:
+            details = "; ".join(f"{issue.get('field')}: {issue.get('message')}" for issue in issues)
+            message = f"{message}: {details}"
+        raise ApiException(response.status_code, message, correlation_id)
     if response.status_code >= 500:
-        raise ApiException.bad_gateway()
+        correlation_id = correlation_id or correlation_id_var.get()
+        LOG.error("mic-mooi returned %s for a work request (correlationId=%s)",
+                  response.status_code, correlation_id)
+        raise ApiException(502, "Upstream service failure", correlation_id)
 
 
 async def _get(client: httpx.AsyncClient, url: str, headers: dict[str, str], not_found_message: str) -> dict:
