@@ -99,6 +99,17 @@ def definition_api_command(command: Any, api_prefix: str | None, workspace: Path
     if not tokens or any(token and all(char in ";&|<>$`()" for char in token) for token in tokens):
         return False
     executable = tokens[0]
+    # Codex reports shell commands to its approval hook as a login-shell wrapper. Validate
+    # the single inner command with the same closed policy; do not allow shell composition
+    # or arbitrary bash options through this adapter-specific representation.
+    if executable == "/bin/bash" and len(tokens) == 3 and tokens[1] == "-lc":
+        try:
+            inner_tokens = shlex.split(tokens[2])
+        except ValueError:
+            return False
+        if not inner_tokens or inner_tokens[0] in ("bash", "/bin/bash"):
+            return False
+        return definition_api_command(tokens[2], api_prefix, workspace)
     if executable == "rg" or executable == "sed" or executable in _PLAIN_COMMANDS:
         # Unquoted globs, braces and tildes expand in the shell into arguments this filter never saw
         # (for instance `.*` can yield `..`), so the validated tokens must be exactly what runs.

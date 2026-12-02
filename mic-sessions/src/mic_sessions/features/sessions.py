@@ -1205,8 +1205,6 @@ def record(session: Session, type_: str, data: dict[str, Any]) -> Event:
         if session.status in (STATUS_FAILED, "closed"):
             session.interactions.clear()
             session.pending = None
-            if session.status == STATUS_FAILED and session.kind == "definition" and session.definition_auto_close:
-                asyncio.get_running_loop().call_soon(lambda: asyncio.create_task(close_session(session.id)))
     elif type_ in (EVENT_PERMISSION_REQUEST, EVENT_QUESTION_REQUEST):
         kind = PENDING_KIND_PERMISSION if type_ == EVENT_PERMISSION_REQUEST else PENDING_KIND_QUESTION
         session.status = STATUS_WAITING
@@ -1235,7 +1233,10 @@ def record(session: Session, type_: str, data: dict[str, Any]) -> Event:
         session.pending = None
         session.interactions.clear()
         session.turn_id = None
-        if session.kind == "definition" and session.definition_auto_close:
+        # A failed turn can be transient (for example, Define's read-only command guard may
+        # reject an agent-generated command). Keep the session available so the user can retry.
+        if (session.status != STATUS_FAILED and session.kind == "definition"
+                and session.definition_auto_close):
             asyncio.get_running_loop().call_soon(lambda: asyncio.create_task(close_session(session.id)))
     elif type_ == EVENT_SESSION_CLEARED:
         session.pending = None
