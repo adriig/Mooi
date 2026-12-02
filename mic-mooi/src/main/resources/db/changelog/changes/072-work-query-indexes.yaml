@@ -1,0 +1,24 @@
+databaseChangeLog:
+  - changeSet:
+      id: 072-work-query-indexes
+      author: mooi
+      changes:
+        - createIndex:
+            tableName: work_task_dependencies
+            indexName: ix_work_task_dependencies_depends_on
+            columns:
+              - column:
+                  name: depends_on_id
+        - createIndex:
+            tableName: work_items
+            indexName: ix_work_items_status
+            columns:
+              - column:
+                  name: status
+      rollback:
+        - dropIndex:
+            tableName: work_items
+            indexName: ix_work_items_status
+        - dropIndex:
+            tableName: work_task_dependencies
+            indexName: ix_work_task_dependencies_depends_on

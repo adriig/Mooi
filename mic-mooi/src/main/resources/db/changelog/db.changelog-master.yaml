@@ -147,3 +147,5 @@ databaseChangeLog:
       file: db/changelog/changes/070-work-change-request-attention.yaml
   - include:
       file: db/changelog/changes/071-work-task-recovery-verdict.yaml
+  - include:
+      file: db/changelog/changes/072-work-query-indexes.yaml

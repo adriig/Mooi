@@ -24,7 +24,8 @@ class WorkCleanRestartTest {
     final WorkChangeRequestRepository changes = mock(WorkChangeRequestRepository.class);
     final WorkService work = new WorkService(projects, items, tasks, recoveries,
             mock(WorkQaDeliveryRepository.class), changes, mock(WorkSettingsRepository.class),
-            mock(IssueDefinitionRepository.class), mock(Auth.FactoryCredentials.class), Clock.systemUTC());
+            mock(IssueDefinitionRepository.class), mock(Auth.FactoryCredentials.class), Clock.systemUTC(),
+            mock(jakarta.persistence.EntityManager.class));
     WorkItem item;
     WorkTask task;
 
@@ -103,7 +104,7 @@ class WorkCleanRestartTest {
         item.setStatus(ItemStatus.done);
         task.setStatus(TaskStatus.running);
         task.setSessionId(liveSession);
-        when(items.findByStatusIn(List.of(ItemStatus.done))).thenReturn(List.of(item));
+        when(items.findDirtyDoneIds()).thenReturn(List.of(itemId));
         when(changes.findItemIdsByStatus(ChangeStatus.analyzing)).thenReturn(List.of());
 
         var result = work.reconcileChanges(java.util.Set.of(liveSession), java.util.Set.of());
@@ -225,7 +226,7 @@ class WorkCleanRestartTest {
         TaskRecovery recovery = new TaskRecovery();
         recovery.setTaskId(task.getId());
         recovery.setSnapshotValid(false);
-        when(recoveries.findByItemId(itemId)).thenReturn(List.of(recovery));
+        when(recoveries.findByItemIdIn(List.of(itemId))).thenReturn(List.of(recovery));
         var payload = work.retryTask(owner, project, itemId, task.getId()).tasks().getFirst();
         assertNull(task.getRecoveryVerdict());
         assertFalse(task.isCleanRestartPending());
@@ -242,12 +243,12 @@ class WorkCleanRestartTest {
         TaskRecovery recovery = new TaskRecovery();
         recovery.setTaskId(task.getId());
         recovery.setSnapshotValid(true);
-        when(recoveries.findByItemId(itemId)).thenReturn(List.of(recovery));
+        when(recoveries.findByItemIdIn(List.of(itemId))).thenReturn(List.of(recovery));
         assertEquals("recoverable", work.payload(item).tasks().getFirst().recoveryDisposition().state());
         // The current snapshot is the latest saved one, not the row keyed by `attempts`.
         task.setAttempts(5);
         assertEquals("recoverable", work.payload(item).tasks().getFirst().recoveryDisposition().state());
-        when(recoveries.findByItemId(itemId)).thenReturn(List.of());
+        when(recoveries.findByItemIdIn(List.of(itemId))).thenReturn(List.of());
         task.setAttempts(0);
         assertEquals("normal", work.payload(item).tasks().getFirst().recoveryDisposition().state());
         verify(tasks, never()).save(any());

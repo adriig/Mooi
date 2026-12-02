@@ -48,6 +48,7 @@ import jakarta.persistence.CollectionTable;
 import jakarta.persistence.Column;
 import jakarta.persistence.ElementCollection;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityManager;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
@@ -462,6 +463,7 @@ public class ProjectWorkFeature {
         private final IssueDefinitionRepository definitions;
         private final Auth.FactoryCredentials credentials;
         private final Clock clock;
+        private final EntityManager entityManager;
         private final ObjectMapper json = JsonMapper.shared();
 
         @Transactional
@@ -533,37 +535,39 @@ public class ProjectWorkFeature {
             List<RunnerItem> changed = new ArrayList<>();
             // A done item is terminal. Older issue-close and runner paths could leave unfinished
             // tasks (and their sessions) attached to it, so reconcile those rows on every runner tick.
-            for (WorkItem candidate : items.findByStatusIn(List.of(ItemStatus.done))) {
-                if (advancingItems.contains(candidate.getId())) continue;
-                WorkItem item = items.findLockedById(candidate.getId()).orElse(null);
-                if (item == null || item.getStatus() != ItemStatus.done) continue;
-                List<WorkTask> all = tasks.findByItemId(item.getId());
-                List<UUID> sessionsToClose = all.stream().map(WorkTask::getSessionId)
-                        .filter(java.util.Objects::nonNull).distinct().toList();
-                boolean dirty = all.stream().anyMatch(task -> (task.getStatus() != TaskStatus.done
-                        && task.getStatus() != TaskStatus.cancelled)
-                        || task.getSessionId() != null);
-                if (!dirty) continue;
-                OffsetDateTime now = OffsetDateTime.now(clock);
-                for (WorkTask task : all) {
-                    if (task.getStatus() != TaskStatus.done && task.getStatus() != TaskStatus.cancelled) {
-                        task.setStatus(TaskStatus.cancelled);
-                        task.setReport("Work item is done; unfinished task was cancelled");
-                        task.setFinishedAt(now);
-                    }
-                    task.setSessionId(null);
-                }
-                tasks.saveAll(all);
-                changed.add(runnerItem(item, all, sessionsToClose));
-            }
-            // Include paused items and revoked callers: reconciliation needs no user's live grant.
-            List<UUID> itemIds = changes.findItemIdsByStatus(ChangeStatus.analyzing);
-            for (UUID itemId : itemIds) {
-                // The concurrent runner may be between saving a lease and registering its session.
-                // Its live-session snapshot cannot prove an in-flight item's analyst disappeared.
+            Set<UUID> dirtyIds = new HashSet<>(items.findDirtyDoneIds());
+            Set<UUID> analyzingIds = new HashSet<>(changes.findItemIdsByStatus(ChangeStatus.analyzing));
+            Set<UUID> candidates = new HashSet<>(dirtyIds);
+            candidates.addAll(analyzingIds);
+            // One stable order across both kinds of reconciliation, including overlapping requests.
+            for (UUID itemId : candidates.stream().sorted(Comparator.comparing(UUID::toString)).toList()) {
+                // A live-session snapshot cannot disprove a lease still being registered by the runner.
                 if (advancingItems.contains(itemId)) continue;
                 WorkItem item = items.findLockedById(itemId).orElse(null);
                 if (item == null) continue;
+                if (dirtyIds.contains(itemId) && item.getStatus() == ItemStatus.done) {
+                    List<WorkTask> all = tasks.findByItemId(item.getId());
+                    List<UUID> sessionsToClose = all.stream().map(WorkTask::getSessionId)
+                            .filter(java.util.Objects::nonNull).distinct().toList();
+                    boolean dirty = all.stream().anyMatch(task -> (task.getStatus() != TaskStatus.done
+                            && task.getStatus() != TaskStatus.cancelled)
+                            || task.getSessionId() != null);
+                    if (dirty) {
+                        OffsetDateTime now = OffsetDateTime.now(clock);
+                        for (WorkTask task : all) {
+                            if (task.getStatus() != TaskStatus.done && task.getStatus() != TaskStatus.cancelled) {
+                                task.setStatus(TaskStatus.cancelled);
+                                task.setReport("Work item is done; unfinished task was cancelled");
+                                task.setFinishedAt(now);
+                            }
+                            task.setSessionId(null);
+                        }
+                        tasks.saveAll(all);
+                        changed.add(runnerItem(item, all, sessionsToClose));
+                    }
+                }
+                // Include paused items and revoked callers: reconciliation needs no user's live grant.
+                if (!analyzingIds.contains(itemId)) continue;
                 for (WorkChangeRequest row : changes.findByItemIdOrderByCreatedAtAscIdAsc(itemId)) {
                     if (row.getStatus() != ChangeStatus.analyzing || liveSessions.contains(row.getSessionId())) continue;
                     row.setStatus(ChangeStatus.queued);
@@ -742,46 +746,90 @@ public class ProjectWorkFeature {
 
         @Transactional
         public WorkPayload recordDeployment(UUID projectId, DeploymentOutcome outcome) {
-            if (!projects.existsById(projectId)) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Project not found");
+            // Serialize deployments even when their changed-item sets are disjoint (or empty).
+            projects.findLockedById(projectId).orElseThrow(() ->
+                    new ResponseStatusException(HttpStatus.NOT_FOUND, "Project not found"));
+            List<WorkItem> rows = items.findByProjectId(projectId);
+            Map<UUID, List<WorkTask>> snapshotTasks = tasks.findByItemIdIn(rows.stream().map(WorkItem::getId).toList())
+                    .stream().collect(Collectors.groupingBy(WorkTask::getItemId));
+            List<UUID> candidateIds = rows.stream()
+                    .filter(item -> deploymentChanges(item, snapshotTasks.getOrDefault(item.getId(), List.of()), outcome))
+                    .map(WorkItem::getId).sorted(Comparator.comparing(UUID::toString)).toList();
+            if (candidateIds.isEmpty()) return new WorkPayload(List.of());
+            // Discard the unlocked selection snapshot. Locks remain held by the transaction; reload
+            // candidates after their item locks so concurrent task progress cannot be overwritten.
+            entityManager.clear();
+            List<WorkItem> locked = new ArrayList<>();
+            for (UUID id : candidateIds) {
+                items.findLockedById(id).filter(item -> item.getProjectId().equals(projectId)).ifPresent(locked::add);
             }
+            Map<UUID, List<WorkTask>> byItem = tasks.findByItemIdIn(locked.stream().map(WorkItem::getId).toList()).stream()
+                    .collect(Collectors.groupingBy(WorkTask::getItemId));
             List<ItemPayload> changed = new ArrayList<>();
-            // Stable lock order also serializes overlapping reconciliation requests.
-            for (UUID id : items.findIdsByProjectId(projectId)) {
-                WorkItem item = lockedItem(projectId, id);
-                List<WorkTask> all = tasks.findByItemId(id);
+            PayloadContext context = payloadContext(locked);
+            for (WorkItem item : locked) {
+                List<WorkTask> all = byItem.getOrDefault(item.getId(), List.of());
+                if (!deploymentChanges(item, all, outcome)) continue;
                 for (WorkTask task : all) {
-                    if (task.getStatus() == TaskStatus.cancelled) continue;
-                    if (task.getMergeSha() == null) continue;
-                    boolean contained = outcome.containedTaskIds().contains(task.getId());
-                    task.setInCurrentRelease(contained);
-                    if (task.getQaOfId() == null && task.getStatus() == TaskStatus.done
-                            && contained && task.getDeployedVersion() == null) {
-                        task.setDeployedVersion(outcome.releaseTag());
-                        task.setDeployedAt(outcome.deployedAt());
-                    }
+                    DeploymentState state = taskDeployment(task, outcome);
+                    task.setInCurrentRelease(state.inCurrentRelease());
+                    task.setDeployedVersion(state.version());
+                    task.setDeployedAt(state.at());
                 }
-                tasks.saveAll(all);
+                // Managed rows are dirty-checked: unchanged tasks generate no writes.
                 recomputeDeployment(item, all);
                 item.setUpdatedAt(OffsetDateTime.now(clock));
                 items.save(item);
-                changed.add(toPayload(item, all));
+                changed.add(toPayload(item, all, context));
             }
             return new WorkPayload(changed);
         }
 
         private static void recomputeDeployment(WorkItem item, List<WorkTask> all) {
+            DeploymentState state = itemDeployment(item, all, WorkService::deploymentState);
+            item.setInCurrentRelease(state.inCurrentRelease());
+            item.setDeployedVersion(state.version());
+            item.setDeployedAt(state.at());
+        }
+
+        private record DeploymentState(Boolean inCurrentRelease, String version, OffsetDateTime at) { }
+
+        private static DeploymentState deploymentState(WorkTask task) {
+            return new DeploymentState(task.getInCurrentRelease(), task.getDeployedVersion(), task.getDeployedAt());
+        }
+
+        private static DeploymentState deploymentState(WorkItem item) {
+            return new DeploymentState(item.getInCurrentRelease(), item.getDeployedVersion(), item.getDeployedAt());
+        }
+
+        private static DeploymentState taskDeployment(WorkTask task, DeploymentOutcome outcome) {
+            if (task.getStatus() == TaskStatus.cancelled || task.getMergeSha() == null) return deploymentState(task);
+            boolean contained = outcome.containedTaskIds().contains(task.getId());
+            boolean first = task.getQaOfId() == null && task.getStatus() == TaskStatus.done
+                    && contained && task.getDeployedVersion() == null;
+            return new DeploymentState(contained, first ? outcome.releaseTag() : task.getDeployedVersion(),
+                    first ? outcome.deployedAt() : task.getDeployedAt());
+        }
+
+        private static boolean deploymentChanges(WorkItem item, List<WorkTask> all, DeploymentOutcome outcome) {
+            return all.stream().anyMatch(task -> !deploymentState(task).equals(taskDeployment(task, outcome)))
+                    || !deploymentState(item).equals(itemDeployment(item, all, task -> taskDeployment(task, outcome)));
+        }
+
+        private static DeploymentState itemDeployment(WorkItem item, List<WorkTask> all,
+                                                       Function<WorkTask, DeploymentState> state) {
             List<WorkTask> development = all.stream().filter(task -> task.getQaOfId() == null
                     && task.getStatus() != TaskStatus.cancelled).toList();
-            item.setInCurrentRelease(development.isEmpty()
-                    || development.stream().anyMatch(task -> task.getInCurrentRelease() == null) ? null
-                    : development.stream().allMatch(task -> Boolean.TRUE.equals(task.getInCurrentRelease())));
+            Boolean current = development.isEmpty()
+                    || development.stream().anyMatch(task -> state.apply(task).inCurrentRelease() == null) ? null
+                    : development.stream().allMatch(task -> Boolean.TRUE.equals(state.apply(task).inCurrentRelease()));
             boolean deployed = item.getStatus() == ItemStatus.done && !development.isEmpty()
-                    && development.stream().allMatch(task -> task.getDeployedVersion() != null);
+                    && development.stream().allMatch(task -> state.apply(task).version() != null);
             WorkTask latest = deployed ? development.stream()
-                    .max(Comparator.comparing(WorkTask::getDeployedAt).thenComparing(WorkTask::getId)).orElseThrow() : null;
-            item.setDeployedVersion(latest == null ? null : latest.getDeployedVersion());
-            item.setDeployedAt(latest == null ? null : latest.getDeployedAt());
+                    .max(Comparator.comparing((WorkTask task) -> state.apply(task).at())
+                            .thenComparing(WorkTask::getId)).orElseThrow() : null;
+            return new DeploymentState(current, latest == null ? null : state.apply(latest).version(),
+                    latest == null ? null : state.apply(latest).at());
         }
 
         /**
@@ -809,10 +857,11 @@ public class ProjectWorkFeature {
             List<WorkItem> rows = items.findByProjectId(projectId);
             Map<UUID, List<WorkTask>> byItem = tasks.findByItemIdIn(rows.stream().map(WorkItem::getId).toList())
                     .stream().collect(Collectors.groupingBy(WorkTask::getItemId));
+            PayloadContext context = payloadContext(rows);
             return new WorkPayload(rows.stream()
                     .sorted(Comparator.comparing((WorkItem item) -> item.getStatus() == ItemStatus.done)
                             .thenComparing(WorkItem::getRank, Comparator.reverseOrder()))
-                    .map(item -> toPayload(item, byItem.getOrDefault(item.getId(), List.of())))
+                    .map(item -> toPayload(item, byItem.getOrDefault(item.getId(), List.of()), context))
                     .toList());
         }
 
@@ -1105,12 +1154,13 @@ public class ProjectWorkFeature {
                     .stream().collect(Collectors.toMap(WorkProject::getId, WorkProject::getPlayerId));
             Map<UUID, WorkSettingsPayload> limits = settings.findAllById(projectIds).stream()
                     .collect(Collectors.toMap(WorkSettings::getProjectId, WorkService::toPayload));
+            PayloadContext context = payloadContext(rows);
             return new RunningPayload(rows.stream()
                     .filter(item -> owners.containsKey(item.getProjectId()))
-                    .filter(item -> definitionState(item) == DefinitionState.DEFINED && executable(item))
+                    .filter(item -> definitionState(item, context) == DefinitionState.DEFINED && executable(item, context))
                     .map(item -> new RunnerItem(owners.get(item.getProjectId()), item.getRunnerAuthSessionId(),
                             limits.getOrDefault(item.getProjectId(), WorkSettingsPayload.DEFAULTS),
-                            toPayload(item, byItem.getOrDefault(item.getId(), List.of())), List.of()))
+                            toPayload(item, byItem.getOrDefault(item.getId(), List.of()), context), List.of()))
                     .toList());
         }
 
@@ -2025,14 +2075,41 @@ public class ProjectWorkFeature {
         }
 
         private ItemPayload toPayload(WorkItem item, List<WorkTask> all) {
-            Map<UUID, List<TaskRecovery>> recoveryRows = recoveries.findByItemId(item.getId()).stream()
-                    .collect(Collectors.groupingBy(TaskRecovery::getTaskId));
+            return toPayload(item, all, payloadContext(List.of(item)));
+        }
+
+        private record DefinitionKey(UUID projectId, Integer issueNumber) { }
+
+        private record PayloadContext(Map<UUID, List<TaskRecovery>> recoveries,
+                                      Map<DefinitionKey, IssueDefinition> definitions,
+                                      Map<UUID, List<WorkChangeRequest>> changes) {
+            Optional<IssueDefinition> definition(WorkItem item) {
+                return Optional.ofNullable(definitions.get(new DefinitionKey(item.getProjectId(), item.getIssueNumber())));
+            }
+        }
+
+        private PayloadContext payloadContext(List<WorkItem> rows) {
+            if (rows.isEmpty()) return new PayloadContext(Map.of(), Map.of(), Map.of());
+            List<UUID> ids = rows.stream().map(WorkItem::getId).toList();
+            List<UUID> issueItems = rows.stream().filter(item -> item.getKind() != ItemKind.feature)
+                    .map(WorkItem::getId).toList();
+            Map<DefinitionKey, IssueDefinition> issueDefinitions = issueItems.isEmpty() ? Map.of()
+                    : definitions.findByItemIds(issueItems).stream().collect(Collectors.toMap(
+                            row -> new DefinitionKey(row.getProjectId(), row.getIssueNumber()), Function.identity()));
+            return new PayloadContext(recoveries.findByItemIdIn(ids).stream()
+                    .collect(Collectors.groupingBy(TaskRecovery::getTaskId)), issueDefinitions,
+                    changes.findByItemIdInOrderByCreatedAtAscIdAsc(ids).stream()
+                            .collect(Collectors.groupingBy(WorkChangeRequest::getItemId)));
+        }
+
+        private ItemPayload toPayload(WorkItem item, List<WorkTask> all, PayloadContext context) {
             return new ItemPayload(item.getId(), item.getProjectId(), item.getKind(), item.getIssueNumber(),
                     item.getTitle(), item.getSpec(), item.getStatus(),
                     item.getStatus() == ItemStatus.paused ? item.getPauseReason() : null, item.getDependsOnId(),
                     item.getStartedAt(),
                     item.getFinishedAt(), item.getCreatedAt(), item.getUpdatedAt(), deployment(item, all),
-                    definitionState(item), hasProposal(item),
+                    definitionState(item, context), item.getKind() != ItemKind.feature
+                            && context.definition(item).map(row -> row.getProposal() != null).orElse(false),
                     all.stream().sorted(Comparator.comparingInt(WorkTask::getPosition)
                                     .thenComparing(task -> task.getQaOfId() != null)
                                     .thenComparing(WorkTask::getCreatedAt, Comparator.nullsLast(Comparator.naturalOrder())))
@@ -2042,7 +2119,7 @@ public class ProjectWorkFeature {
                                             task.getEffort()),
                                      readAlternatives(task.getAlternatives()), task.isAutoMerge(), task.isTests(),
                                      task.getQaOfId(), task.getFixOfId(), task.getStatus(), task.getSessionId(),
-                                     task.getAttempts(), task.getAttemptsBase(), task.getReport(), recoveryDisposition(task, recoveryRows.getOrDefault(task.getId(), List.of())),
+                                     task.getAttempts(), task.getAttemptsBase(), task.getReport(), recoveryDisposition(task, context.recoveries().getOrDefault(task.getId(), List.of())),
                                      task.getSegments(), task.getStalledSegments(), task.getLastSnapshotRevision(), task.getContextHandoff(),
                                      readQaReport(task.getQaReport()),
                                      task.getFindingId(),
@@ -2051,7 +2128,7 @@ public class ProjectWorkFeature {
                                      readQaHandoff(task.getBlockerHandoff()), readQaHandoff(task.getFollowUpIssue()),
                                      List.copyOf(task.getDependsOn()),
                                      task.getStartedAt(), task.getFinishedAt()))
-                            .toList(), changes.findByItemIdOrderByCreatedAtAscIdAsc(item.getId()).stream()
+                            .toList(), context.changes().getOrDefault(item.getId(), List.of()).stream()
                                     .map(this::changePayload).toList());
         }
 
@@ -2061,9 +2138,15 @@ public class ProjectWorkFeature {
                             .map(IssueDefinition::getState).orElse(DefinitionState.NEW);
         }
 
-        private boolean hasProposal(WorkItem item) {
-            return item.getKind() != ItemKind.feature && definitions.findByProjectIdAndIssueNumber(
-                    item.getProjectId(), item.getIssueNumber()).map(row -> row.getProposal() != null).orElse(false);
+        private DefinitionState definitionState(WorkItem item, PayloadContext context) {
+            return item.getKind() == ItemKind.feature ? DefinitionState.DEFINED
+                    : context.definition(item).map(IssueDefinition::getState).orElse(DefinitionState.NEW);
+        }
+
+        private boolean executable(WorkItem item, PayloadContext context) {
+            return item.getKind() == ItemKind.feature || context.definition(item)
+                    .map(row -> row.getAccepted() == null || json.readValue(row.getAccepted(), DefinitionProposal.class)
+                            .executable()).orElse(false);
         }
 
         private boolean executable(WorkItem item) {
@@ -2998,6 +3081,14 @@ public class ProjectWorkFeature {
 
     public interface IssueDefinitionRepository extends JpaRepository<IssueDefinition, UUID> {
         Optional<IssueDefinition> findByProjectIdAndIssueNumber(UUID projectId, Integer issueNumber);
+
+        @Query("""
+                select definition from IssueDefinition definition where exists (
+                    select item.id from WorkItem item where item.id in :itemIds
+                    and item.projectId = definition.projectId and item.issueNumber = definition.issueNumber
+                )
+                """)
+        List<IssueDefinition> findByItemIds(@Param("itemIds") List<UUID> itemIds);
     }
 
     /** Immutable proposal content plus its acceptance receipt, retained across later revisions. */
@@ -3056,6 +3147,8 @@ public class ProjectWorkFeature {
 
     public interface WorkChangeRequestRepository extends JpaRepository<WorkChangeRequest, UUID> {
         List<WorkChangeRequest> findByItemIdOrderByCreatedAtAscIdAsc(UUID itemId);
+
+        List<WorkChangeRequest> findByItemIdInOrderByCreatedAtAscIdAsc(List<UUID> itemIds);
         @Query("select distinct request.itemId from WorkChangeRequest request where request.status = :status order by request.itemId")
         List<UUID> findItemIdsByStatus(@Param("status") ChangeStatus status);
         boolean existsByItemIdAndStatus(UUID itemId, ChangeStatus status);
@@ -3367,6 +3460,8 @@ public class ProjectWorkFeature {
         /** Every snapshot row of an item; {@link WorkService#currentRecovery} picks each task's current one. */
         List<TaskRecovery> findByItemId(UUID itemId);
 
+        List<TaskRecovery> findByItemIdIn(List<UUID> itemIds);
+
         Optional<TaskRecovery> findByTaskIdAndAttempt(UUID taskId, int attempt);
 
         List<TaskRecovery> findByTaskId(UUID taskId);
@@ -3410,8 +3505,15 @@ public class ProjectWorkFeature {
 
         List<WorkItem> findByProjectId(UUID projectId);
 
-        @Query("select item.id from WorkItem item where item.projectId = :projectId order by item.id")
-        List<UUID> findIdsByProjectId(@Param("projectId") UUID projectId);
+        @Query(value = """
+                select item.id from work_items item
+                where item.status = 'done' and exists (
+                    select 1 from work_tasks task where task.item_id = item.id
+                    and (task.status not in ('done', 'cancelled') or task.session_id is not null)
+                )
+                order by item.id
+                """, nativeQuery = true)
+        List<UUID> findDirtyDoneIds();
 
         List<WorkItem> findByStatusIn(List<ItemStatus> statuses);
 
@@ -3495,6 +3597,9 @@ public class ProjectWorkFeature {
     }
 
     public interface WorkProjectRepository extends JpaRepository<WorkProject, UUID> {
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        Optional<WorkProject> findLockedById(UUID id);
 
         @Lock(LockModeType.PESSIMISTIC_WRITE)
         Optional<WorkProject> findLockedByIdAndPlayerId(UUID id, UUID playerId);
