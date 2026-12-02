@@ -85,11 +85,6 @@ export const AnalyticsPanel = ({ projectId, onFix }: AnalyticsPanelProps) => {
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
-      <Card className="grid gap-4 p-4 sm:p-5 md:grid-cols-3">
-        <div><h2 className="text-sm font-semibold">Statistics</h2></div>
-        <div><h2 className="text-sm font-semibold">SEO · search performance</h2></div>
-        <div><h2 className="text-sm font-semibold">GEO · AI discovery</h2></div>
-      </Card>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
         <AnalyticsRangePicker range={range} onPreset={onPreset} onCustom={onCustom} />
         <div className="flex flex-wrap items-center gap-2">
