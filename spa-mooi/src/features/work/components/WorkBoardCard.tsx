@@ -87,7 +87,7 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
       onClose={() => { setReviewing(false); definition.clearError(); }} /> : null}
     {!entry.issue?.hasProposal ? pendingProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p>
       : definitionSession?.status === 'failed' ? <p role="status" className="mx-1.5 text-xs text-danger">Definition failed; retry to reopen the session.</p>
-        : activeDefinitionSession ? <p role="status" className="mx-1.5 text-xs text-info">Defining issue…</p> : null : null}
+        : null : null}
     {defineError ? <div role="alert" className="mt-1 flex items-center justify-between gap-2 rounded-control bg-danger-soft px-2 py-1.5 text-xs text-danger">
       <span>{defineError}</span><button type="button" className="font-semibold underline" onClick={() => { void define(); }}>Retry</button>
     </div> : null}
