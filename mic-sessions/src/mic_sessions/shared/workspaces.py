@@ -1136,6 +1136,43 @@ class Workspaces:
         LOG.info("Workspace %s squashed into %s at %s", workspace, target, commit[:7])
         return preview, commit
 
+    async def merged_commit(self, workspace: Path, target: str, token: str, limit: int = 500) -> str | None:
+        """The target commit that already published the working tree, or None.
+
+        Walks the target's first-parent history after the commit the workspace forked from, oldest
+        first, and returns the first commit that holds every change of the working tree while its parent
+        did not: the squash `merge` pushed. Work the target held at the fork has no publishing commit and
+        yields None, and so does a workspace already reset onto its merge (its caller knows that commit
+        from the `merge.completed` event).
+        """
+        if not await self._fetch(workspace, target, token):
+            return None
+        remote = f"refs/remotes/origin/{target}"
+        snapshot = await self._snapshot(workspace)
+        code, base, _ = await self._run("-C", str(workspace), "merge-base", snapshot, remote)
+        if code != 0 or not base.strip():
+            return None
+        base = base.strip()
+        listing = await self._git("-C", str(workspace), "rev-list", "--first-parent", "--reverse",
+                                  f"{base}..{remote}")
+
+        async def holds(commit: str) -> bool:
+            code, stdout, _ = await self._run("-C", str(workspace), "merge-tree", "--write-tree", "--name-only",
+                                              "--no-messages", "-z", snapshot, commit)
+            if code != 0:
+                return False
+            tree = (await self._git("-C", str(workspace), "rev-parse", f"{commit}^{{tree}}")).strip()
+            return stdout.split("\0")[0].strip() == tree
+
+        for commit in listing.split()[:limit]:
+            if not await holds(commit):
+                continue
+            code, parent, _ = await self._run("-C", str(workspace), "rev-parse", "-q", "--verify", f"{commit}^1")
+            if code == 0 and parent.strip() and await holds(parent.strip()):
+                return None
+            return commit
+        return None
+
     async def delete_remote_branch(self, workspace: Path, branch: str, token: str) -> None:
         """Deletes a session branch after its changes have been published to the target."""
         code, _, detail = await self._run(*_NO_CREDENTIAL_HELPER, "-C", str(workspace), "push", "--porcelain",
@@ -1491,6 +1528,10 @@ async def merge(
     workspace: Path, target: str, message: str, identity: GitIdentity, token: str,
 ) -> tuple[MergePreview, str | None]:
     return await get_workspaces().merge(workspace, target, message, identity, token)
+
+
+async def merged_commit(workspace: Path, target: str, token: str) -> str | None:
+    return await get_workspaces().merged_commit(workspace, target, token)
 
 
 async def delete_remote_branch(workspace: Path, branch: str, token: str) -> None:

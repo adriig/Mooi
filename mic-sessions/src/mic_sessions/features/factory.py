@@ -1340,6 +1340,9 @@ _CONTINUE_MARK = CONTINUE.split("{", 1)[0]
 # runner restart before the continuation reaches the agent resumes it as a new segment, not a new attempt.
 CONTINUATION = "continuation"
 _HANDOFF_STATES = ("requested", "checkpoint", "forced", "handoff")
+# The durable report of a `merging` task whose conflicts the agent is resolving: how a re-adopted run
+# tells a cut resolution from a cut merge.
+_RESOLVING = "Resolving merge conflicts with the agent"
 
 CHECKPOINT = ("Context checkpoint requested by the software factory. Stop implementation, commit eligible work "
               "locally without pushing (QA stays read-only), and POST a task report with outcome `continue`, "
@@ -1384,6 +1387,15 @@ class TaskRun:
     # Its last turn could not settle because the factory credential was revoked: settle it on Resume.
     resettle: bool = False
     resolutions: int = 0
+    # A re-adopted run whose conflict resolution was cut by a lost session resumes it without consuming
+    # another resolution.
+    resume_resolution: bool = False
+    # The commit that published this development task, known from `merge.completed`, the durable task or
+    # git. Once known it travels with every progress report, so a failed finish never loses it.
+    merge_sha: str | None = None
+    # A re-adopted run in `merging`/`resolving` (or auto-merge `review`) whose merge must be verified or
+    # retried: its `merge.completed` event may have happened before the runner lost it, or never.
+    merge_check: bool = False
     # `working`, `resolving` (agentic merge running), `merging` or `review` (waiting for merge or Resume).
     phase: str = "working"
     status: str = "running"
@@ -1827,6 +1839,8 @@ async def _report(run_or_task: TaskRun | Json, status_: str, *, session_id: UUID
     """Saves a task's progress in mic-mooi and announces its item."""
     if isinstance(run_or_task, TaskRun):
         task_id, player_hint = run_or_task.task_id, run_or_task.player_id
+        if not run_or_task.qa:
+            merge_sha = merge_sha or run_or_task.merge_sha
         session_id = session_id if session_id is not None else run_or_task.session_id
         attempts = run_or_task.attempts if attempts is None else attempts
         run_or_task.status = status_
@@ -2141,10 +2155,16 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
                     _background(_close_failed(live.id))
                 continue
             if (live.status == STATUS_READY and live.pending is None and not live.queue
-                    and run.phase != "merging" and not run.settling and not run.finishing):
+                    and (run.phase != "merging" or run.merge_check) and not run.settling and not run.finishing):
                 # Snapshots and settlements do git work and take the item's lock to save, so they run
                 # outside this one; a settlement snapshots the workspace first.
-                if run.status != "attention" and (
+                if run.merge_check and not run.qa and (
+                        run.merge_sha or run.status != "attention") and (
+                        adopted or run.merge_sha or item.get("status") == "running"):
+                    # A re-adopted merge, or a published one whose finish failed: verify, finish or retry.
+                    # Only a published one finishes while paused; `_merge` defers the rest until Resume.
+                    _background(_after_turn(run))
+                elif run.status != "attention" and (
                         run.outcome is not None or run.phase == "resolving"
                         or (run.context_handoff == CONTINUATION and run.continued_turn is None)) and (
                         adopted or item.get("status") == "running"):
@@ -2173,6 +2193,11 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
             continue
         _runs.pop(UUID(session_id), None)
         recovery = await _current_recovery(task, task.get("segments", 0))
+        if not task.get("qaOf") and task.get("mergeSha"):
+            # Its merge was published and saved before the session was lost: only the finish is missing.
+            item = await _finish_published(item, task, caller, player_id, recovery)
+            tasks = item.get("tasks", tasks)
+            continue
         if task["status"] in ("running", "attention"):
             blocker = (recovery or {}).get("reportedOutcome") == "blocked" or (
                 isinstance(task.get("qaReport"), dict)
@@ -2249,8 +2274,13 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
                                  report=f"Task recovery needs attention: {problem}")
         else:
             assert recovery is not None  # _recovery_problem(None) is always a failure.
-            item = await _report(task, task["status"] if task["status"] in ("review", "merging") else "planned",
-                                 attempts=attempts)
+            resumed_status = task["status"] if task["status"] in ("review", "merging") else "planned"
+            if resumed_status == "merging" and item.get("status") != "running":
+                # Nothing merges while paused: it waits in review, and Resume relaunches it to merge.
+                resumed_status = "review"
+            # The report tells a relaunched run whether it was resolving conflicts (see `_adopt`).
+            item = await _report(task, resumed_status, attempts=attempts,
+                                 report=task.get("report") if resumed_status != "planned" else None)
             if recovery is not None:
                 recoveries[task["id"]] = recovery
         tasks = item.get("tasks", tasks)
@@ -2303,6 +2333,17 @@ def _adopt(item: Json, task: Json, session: Session, player_id: UUID, settings: 
                   qa_rounds=task.get("qaRounds", 0),
                   status=task["status"], phase="review" if task["status"] == "review" else "working", limits=settings,
                   recovered=recovery is not None, recovery_expected=recovery is not None)
+    if not run.qa:
+        run.merge_sha = task.get("mergeSha")
+        if task["status"] == "merging":
+            # The merge or conflict resolution in flight when the runner lost this run: verify it landed,
+            # or retry it, instead of waiting for a `merge.completed` event that may never come.
+            resolving = str(task.get("report") or "").startswith(_RESOLVING)
+            run.phase = "resolving" if resolving else "merging"
+            run.resolutions = 1 if resolving else 0
+            run.merge_check = True
+        elif task["status"] == "review" and run.auto_merge:
+            run.merge_check = True
     if run.qa and task.get("status") not in ("planned", "queued") and isinstance(task.get("qaReport"), dict):
         try:
             run.outcome = TaskReport.model_validate(task["qaReport"])
@@ -2326,13 +2367,20 @@ def _adopt(item: Json, task: Json, session: Session, player_id: UUID, settings: 
 
 
 async def _wait(task: Json, reason: str) -> None:
-    """Queues a task that cannot launch yet; saying it again on every tick would only add noise."""
-    if task["status"] != "queued" or task.get("report") != reason:
-        await _report(task, "queued", report=reason)
+    """Queues a task that cannot launch yet; saying it again on every tick would only add noise. A
+    development task waiting to merge keeps waiting in review, so its relaunch merges its finished work
+    instead of briefing it again, and it holds no merge lock (change requests, FEATURE.md) meanwhile."""
+    waiting = "review" if not task.get("qaOf") and task["status"] in ("review", "merging") else "queued"
+    if task["status"] != waiting or task.get("report") != reason:
+        await _report(task, waiting, report=reason)
 
 
 async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, settings: Json, *,
                   recovery: Json | None = None) -> None:
+    if not task.get("qaOf") and task.get("mergeSha"):
+        # Already published (e.g. retried after a failed finish): finishing needs no new session.
+        await _finish_published(item, task, caller, player_id, recovery or await _current_recovery(task))
+        return
     clean_restart = _clean_restart_pending(task)
     if clean_restart:
         recovery = None
@@ -2421,8 +2469,10 @@ async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, setti
                              and task.get("sessionId") and isinstance(task.get("qaReport"), dict))
     recovered_outcome = ((task.get("qaReport") or {}).get("outcome")
                          if qa_report_pending else (recovery or {}).get("reportedOutcome"))
+    # A development task waiting for or in its merge finished its work: never brief it to start over.
     completed_report = recovered_outcome in ("done", "passed", "defect") or (
-        task.get("qaOf") and recovered_outcome == "blocked")
+        task.get("qaOf") and recovered_outcome == "blocked") or (
+        not task.get("qaOf") and task["status"] in ("review", "merging"))
     initial_message = None if completed_report else _brief(item, task, recovery)
     if initial_message and recovery:
         initial_message += (
@@ -2450,10 +2500,13 @@ async def _launch(item: Json, task: Json, caller: Caller, player_id: UUID, setti
     if task["status"] in ("planned", "queued"):
         run_task["qaReport"] = None
     run = _adopt(item, run_task, session, player_id, settings, recovery=recovery)
+    # The lost session cut its conflict resolution short: resuming it consumes no further attempt.
+    run.resume_resolution = not run.qa and str(task.get("report") or "").startswith(_RESOLVING)
     try:
         updated = await _report(run, launch_status, session_id=session.id, attempts=task["attempts"],
                                 assignment=assignment,
-                                report=(f"Resuming saved progress: {_handoff_text(recovery.get('summary') or recovery.get('nextStep') or 'restored task state')}"
+                                report=_RESOLVING if run.resume_resolution else
+                                (f"Resuming saved progress: {_handoff_text(recovery.get('summary') or recovery.get('nextStep') or 'restored task state')}"
                                         if recovery else None))
     except Exception:
         # mic-mooi did not confirm the launch (timeout, 5xx): the task keeps its previous state without
@@ -2908,7 +2961,7 @@ def _on_session_event(session: Session, type_: str, data: Json) -> None:
     elif type_ == "message.user" and str(data.get("text") or "").startswith(_CONTINUE_MARK):
         _background(_continuation_delivered(run))
     elif (type_ == EVENT_SESSION_STATUS and data.get("status") == STATUS_READY
-          and run.recovered and run.outcome is not None):
+          and ((run.recovered and run.outcome is not None) or run.merge_check)):
         # Durable results are settled by the deterministic runner after the restored workspace is ready;
         # do not send the implementation brief again or ask the model to repeat completed work.
         _background(_after_turn(run))
@@ -2924,6 +2977,8 @@ def _on_session_event(session: Session, type_: str, data: Json) -> None:
         _background(_set_status(run, "attention", "Its session failed: reconnect it from the session page"))
     elif type_ == EVENT_MERGE_COMPLETED:
         commit = data.get("commit")
+        if commit and not run.qa:
+            run.merge_sha = str(commit)  # At once: a tick racing the finish must already know it.
         _background(_finish(run, f"Merged as {str(commit or '')[:10]}", merge_sha=commit))
 
 
@@ -3378,6 +3433,11 @@ async def _settle_turn(run: TaskRun) -> None:
 
 
 async def _settle(run: TaskRun, session: Session) -> None:
+    if not run.qa and (run.merge_check or run.merge_sha):
+        # A re-adopted merge, or a published one whose finish failed: verify, finish or retry it once.
+        run.merge_check = False
+        await _merge(run)
+        return
     if run.phase == "merging":
         # The merge went through and its `merge.completed` event finishes the task.
         return
@@ -3461,7 +3521,10 @@ async def _settle(run: TaskRun, session: Session) -> None:
 async def _merge(run: TaskRun) -> None:
     """Merges a finished development task: clean merges at once, conflicts through the agent first.
     Git and GitHub work runs with no lock held; the run is checked again after each step. A paused item
-    defers the merge until Resume."""
+    defers the merge until Resume. A merge already published only finishes, paused or not."""
+    if run.merge_sha:
+        await _finish(run, f"Merged as {run.merge_sha[:10]}", merge_sha=run.merge_sha)
+        return
     caller = await _run_caller(run)
     if not await _claim_merge(run, caller):
         return
@@ -3469,16 +3532,20 @@ async def _merge(run: TaskRun) -> None:
     if not _current(run):
         return
     if preview.state == "up_to_date":
-        await _finish(run, "Nothing to merge: the default branch already holds this work")
+        await _finish_up_to_date(run, caller)
         return
     if preview.state == "conflicts":
-        if run.resolutions >= run.limits["maxResolutions"]:
+        # Resuming a resolution a lost session cut short consumes no further attempt.
+        resumed, run.resume_resolution = run.resume_resolution, False
+        if not resumed and run.resolutions >= run.limits["maxResolutions"]:
             await _save(run, "attention", report="Its merge conflicts could not be resolved automatically")
             return
-        if await _claim_merge(run, caller, phase="resolving", report="Resolving merge conflicts with the agent"):
-            run.resolutions += 1
+        if await _claim_merge(run, caller, phase="resolving", report=_RESOLVING):
+            if not resumed:
+                run.resolutions += 1
             await sessions.resolve_merge_conflicts(run.session_id, caller)
         return
+    run.resume_resolution = False
     message = (preview.suggestedMessage or f"{'fix' if run.issue_number else 'feat'}: {run.title}").strip()
     if run.issue_number:
         message = f"{message[:180]} (fixes #{run.issue_number})"
@@ -3490,8 +3557,22 @@ async def _merge(run: TaskRun) -> None:
         await _merge(run)
     elif result.state == "up_to_date":
         run.phase = "working"
-        await _finish(run, "Nothing to merge: the default branch already holds this work")
+        await _finish_up_to_date(run, caller)
     # A merged result is finished by the `merge.completed` event.
+
+
+async def _finish_up_to_date(run: TaskRun, caller: Caller) -> None:
+    """The default branch already holds this work: finish with the commit that published it when this
+    session's log or git names one (a merge whose finish was lost), so its deployed version can still be
+    computed; otherwise there was genuinely nothing to merge. A failed lookup fails the settlement rather
+    than finishing without a commit that may exist."""
+    merge_sha = None if run.qa else await sessions.published_merge(run.session_id, caller)
+    if not _current(run):
+        return
+    if merge_sha:
+        await _finish(run, f"Merged as {merge_sha[:10]}", merge_sha=merge_sha)
+    else:
+        await _finish(run, "Nothing to merge: the default branch already holds this work")
 
 
 async def _claim_merge(run: TaskRun, caller: Caller, *, phase: str | None = None, report: str | None = None) -> bool:
@@ -3505,12 +3586,15 @@ async def _claim_merge(run: TaskRun, caller: Caller, *, phase: str | None = None
         item = next((row for row in work.get("items", []) if row["id"] == str(run.item_id)), {})
         if any(change["status"] == "analyzing" for change in item.get("changeRequests", [])):
             run.phase = "review"
+            # Deferred, never dropped: the next tick of a running item merges it again.
+            run.merge_check = True
             if run.status != "review":
                 await _report(run, "review", report="Ready to merge when the change analysis finishes.")
             return False
         if item.get("status") != "running":
             if item.get("status") == "paused":
                 run.phase = "review"
+                run.merge_check = True
                 if run.status != "review":
                     summary = run.outcome.summary if run.outcome else "Work finished."
                     await _report(run, "review", report=f"{summary}\n\nReady to merge when the item resumes.")
@@ -3527,7 +3611,17 @@ async def _finish(run: TaskRun, report: str, *, merge_sha: str | None = None) ->
     if run.finishing or not _current(run):
         return
     run.finishing = True
+    if merge_sha and not run.qa:
+        run.merge_sha = merge_sha
     try:
+        if run.merge_sha and not run.qa:
+            # Durable before anything else can fail: a later finish, settle or relaunch reuses this commit.
+            try:
+                async with _lock_for(_item_locks, run.item_id):
+                    if _current(run):
+                        await _report(run, "merging", report=f"Merged as {run.merge_sha[:10]}; finishing")
+            except Exception:
+                LOG.warning("Task %s could not save its merge commit yet", run.task_id, exc_info=True)
         session = get_registry().get(run.session_id)
         if session is not None:
             await _persist_recovery(run, session, final_summary=report,
@@ -3549,30 +3643,68 @@ async def _finish(run: TaskRun, report: str, *, merge_sha: str | None = None) ->
         async with _lock_for(_item_locks, run.item_id):
             if not _current(run):
                 return
-            item = await _report(run, "done", report=report, merge_sha=merge_sha if not run.qa else None,
-                                 qa_handoff=handoff)
+            item = await _report(run, "done", report=report, qa_handoff=handoff,
+                                 merge_sha=run.merge_sha if not run.qa else None)
             await _close(run)
     except Exception as failure:
         LOG.warning("Task %s could not finish", run.task_id, exc_info=True)
-        run.phase = "working"
         reason = failure.message if isinstance(failure, ApiException) else "Its work could not be wrapped up"
-        with suppress(Exception):
-            await _save(run, "attention", report=f"{reason}: continue in its session or start the item again")
+        if run.merge_sha and not run.qa:
+            # Published already: keep the commit (every report carries it) and let the runner finish again.
+            run.phase = "merging"
+            run.merge_check = True
+            with suppress(Exception):
+                await _save(run, "attention", report=f"{reason}. Merged as {run.merge_sha[:10]}; the runner "
+                                                     "retries finishing it")
+        else:
+            run.phase = "working"
+            with suppress(Exception):
+                await _save(run, "attention", report=f"{reason}: continue in its session or start the item again")
         return
     finally:
         run.finishing = False
     wake()
     await _retire_task_recovery(run.player_id, run.project_id, run.item_id, run.task_id, run.attempts)
     if run.issue_number and item.get("status") == "done":
-        # A merge titled by the player may not name the issue: closing it here is idempotent.
         with suppress(Exception):
-            caller = await _run_caller(run)
-            changed = await mooi.send_work(caller, "PATCH", run.project_id, f"/issues/{run.issue_number}",
-                                           {"state": "closed"}, github=True) or {}
-            _publish_issue(run.player_id, run.project_id, changed.get("issue"))
-            # Closing an issue is a runner-owned event, so reconcile its other queued tasks now
-            # instead of making them wait for the next periodic GitHub poll.
-            await _synced_issues(caller, run.project_id)
+            await _close_issue(await _run_caller(run), run.player_id, run.project_id, run.issue_number)
+
+
+async def _close_issue(caller: Caller, player_id: UUID, project_id: UUID, number: int) -> None:
+    # A merge titled by the player may not name the issue: closing it here is idempotent.
+    changed = await mooi.send_work(caller, "PATCH", project_id, f"/issues/{number}",
+                                   {"state": "closed"}, github=True) or {}
+    _publish_issue(player_id, project_id, changed.get("issue"))
+    # Closing an issue is a runner-owned event, so reconcile its other queued tasks now
+    # instead of making them wait for the next periodic GitHub poll.
+    await _synced_issues(caller, project_id)
+
+
+async def _finish_published(item: Json, task: Json, caller: Caller, player_id: UUID,
+                            recovery: Json | None) -> Json:
+    """Finishes, without a session, a development task whose merge commit was saved: the merge was
+    published, only its finish was lost (a failed report, a restart). Nothing merges here, so it also
+    runs while the item is paused; replaying it is idempotent, as a done task keeps its first commit."""
+    merge_sha = str(task["mergeSha"])
+    reported = recovery if recovery and recovery.get("reportedOutcome") == "done" else {}
+    report = f"Merged as {merge_sha[:10]}"
+    handoff = {
+        "summary": _handoff_text(reported.get("reportedSummary") or reported.get("summary") or report),
+        "files": _handoff_files(reported.get("files") or []),
+        "verifications": [_handoff_text(value)[:2_000] for value in (reported.get("verifications") or [])[:200]],
+        "preparation": _handoff_text(reported.get("reportedPreparation") or ""),
+        "obstacles": [_handoff_text(value)[:2_000] for value in (reported.get("obstacles") or [])[:200]],
+    }
+    updated = await _report(task, "done", clear_session=True, report=report, merge_sha=merge_sha,
+                            qa_handoff=handoff)
+    LOG.info("Work item %s finished task %s from its saved merge %s", item["id"], task["key"], merge_sha[:10])
+    wake()
+    await _retire_task_recovery(player_id, UUID(item["projectId"]), UUID(item["id"]), UUID(task["id"]),
+                                task["attempts"])
+    if item.get("issueNumber") is not None and updated.get("status") == "done":
+        with suppress(Exception):
+            await _close_issue(caller, player_id, UUID(item["projectId"]), item["issueNumber"])
+    return updated or item
 
 
 async def _close(run: TaskRun) -> asyncio.Task[None]:

@@ -1209,9 +1209,10 @@ public class ProjectWorkFeature {
                 task.setBlockerHandoff(json.writeValueAsString(mergeBlocker(
                         readQaHandoff(task.getBlockerHandoff()), progress.blockerHandoff(), task, now)));
             }
-            // Only a successful development merge supplies this; later progress must never clear it.
-            if (progress.status() == TaskStatus.done && task.getQaOfId() == null
-                    && task.getMergeSha() == null && progress.mergeSha() != null) {
+            // Only a successful development merge supplies this; later progress must never clear it. The
+            // runner saves it as soon as the merge is published, before finishing, so a failed finish or a
+            // restart keeps the commit (and the deployed version computed from it).
+            if (task.getQaOfId() == null && task.getMergeSha() == null && progress.mergeSha() != null) {
                 task.setMergeSha(progress.mergeSha());
             }
             if (progress.status() == TaskStatus.done && task.getQaOfId() == null

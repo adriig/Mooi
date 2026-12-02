@@ -2738,6 +2738,20 @@ async def merge_session(
         return _merge_payload(preview, commit, branch_delete_warning)
 
 
+async def published_merge(session_id: UUID, caller: Caller) -> str | None:
+    """The default-branch commit that already published this session's work, if any: its latest
+    `merge.completed` event, or else the commit git finds holding the working tree (a merge pushed by a
+    process that stopped before recording it)."""
+    session = get_registry().get_for(caller, session_id)
+    for event in reversed(session.log.replay(0)):
+        if event.type == EVENT_MERGE_COMPLETED and event.data.get("commit"):
+            return str(event.data["commit"])
+    token = await mooi.fetch_github_token(caller)
+    async with session.operation_lock:
+        _require_mergeable(session)
+        return await workspaces.merged_commit(session.workspace, session.base_branch, token)
+
+
 @router.post("/sessions/{session_id}/merge/resolve", status_code=status.HTTP_202_ACCEPTED)
 async def resolve_merge_conflicts(
     session_id: UUID, caller: Annotated[Caller, Depends(current_caller)]
