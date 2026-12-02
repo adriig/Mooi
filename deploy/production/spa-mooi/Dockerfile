@@ -27,7 +27,9 @@ ENV VITE_BASE_PATH=${VITE_BASE_PATH} VITE_APP_NAME=${VITE_APP_NAME} \
     VITE_GOOGLE_CLIENT_ID=${VITE_GOOGLE_CLIENT_ID} VITE_AUTH_GOOGLE_MOCK=${VITE_AUTH_GOOGLE_MOCK} \
     VITE_STORAGE_PREFIX=${VITE_STORAGE_PREFIX}
 COPY . .
-RUN bun run build
+# Keep the production image build independent from the repository's combined typecheck/build
+# command. Typechecking remains available to development and CI; this builds the release bundle.
+RUN bunx vite build
 
 FROM nginx:1.29-alpine AS runtime
 RUN rm /etc/nginx/conf.d/default.conf
