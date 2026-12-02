@@ -1,9 +1,13 @@
 # Production-owned mic-mooi image; build context is the mic-mooi source directory.
 FROM eclipse-temurin:25-jdk AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY .mvn/ .mvn/
 COPY mvnw pom.xml ./
 RUN --mount=type=cache,target=/root/.m2 chmod +x mvnw && ./mvnw -B -q dependency:go-offline
+COPY scripts ./scripts
 COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -Dmaven.test.skip=true \
     && java -Djarmode=tools -jar target/mic-mooi.jar extract --layers --launcher --destination extracted
