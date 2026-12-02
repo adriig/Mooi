@@ -508,7 +508,9 @@ public class AnalyticsFeature {
 
         private OverviewPayload emptyOverview() { MetricValue z = metric(0, 0); return new OverviewPayload(z,z,z,z,z,z,z,0); }
         private MetricValue metric(long value, long previous) {
-            return new MetricValue(value, previous, previous == 0 ? (value == 0 ? 0d : null) : 100d * (value - previous) / previous);
+            // Double.valueOf keeps the null branch boxed: mixed with a primitive double the ternary would unbox it.
+            Double delta = previous == 0 ? (value == 0 ? Double.valueOf(0d) : null) : Double.valueOf(100d * (value - previous) / previous);
+            return new MetricValue(value, previous, delta);
         }
         private long number(Object value) { return value == null ? 0 : ((Number) value).longValue(); }
 
