@@ -596,9 +596,16 @@ public class ProjectWorkFeature {
 
         private void editable(List<WorkTask> all, UUID taskId) {
             WorkTask task = find(all, taskId);
+            if (hasLiveSession(task)) {
+                throw conflict("A task with an active session cannot be changed");
+            }
             if (task.getStatus() != TaskStatus.planned && task.getStatus() != TaskStatus.queued) {
                 throw conflict("An analyst may only change planned or queued tasks; add a delta task instead");
             }
+        }
+
+        private static boolean hasLiveSession(WorkTask task) {
+            return task != null && task.getSessionId() != null;
         }
 
         private void validateOperation(List<WorkTask> all, ChangeOperation op) {
@@ -892,6 +899,9 @@ public class ProjectWorkFeature {
             WorkItem item = lockedItem(projectId, itemId);
             List<WorkTask> all = new ArrayList<>(tasks.findByItemId(itemId));
             WorkTask task = find(all, taskId);
+            if (hasLiveSession(task)) {
+                throw conflict("A task with an active session cannot be changed");
+            }
             if (STARTED.contains(task.getStatus())) {
                 throw conflict("This task already started: its settings can no longer change");
             }
@@ -931,7 +941,7 @@ public class ProjectWorkFeature {
                 if (update.tests() && qa.isEmpty()) {
                     all.add(newQa(task, null, all));
                 } else if (!update.tests() && qa.isPresent()) {
-                    if (STARTED.contains(qa.get().getStatus())) {
+                    if (hasLiveSession(qa.get()) || STARTED.contains(qa.get().getStatus())) {
                         throw conflict("Its QA task already started");
                     }
                     all.remove(qa.get());
@@ -1009,8 +1019,9 @@ public class ProjectWorkFeature {
             WorkTask task = find(all, taskId);
             Set<UUID> removed = new HashSet<>(Set.of(taskId));
             all.stream().filter(other -> taskId.equals(other.getQaOfId())).forEach(qa -> removed.add(qa.getId()));
-            if (all.stream().anyMatch(other -> removed.contains(other.getId()) && STARTED.contains(other.getStatus()))) {
-                throw conflict("A task that already started cannot be removed");
+            if (all.stream().anyMatch(other -> removed.contains(other.getId())
+                    && (hasLiveSession(other) || STARTED.contains(other.getStatus())))) {
+                throw conflict("A task with an active session cannot be removed");
             }
             if (task.getQaOfId() != null) {
                 all.stream().filter(owner -> owner.getId().equals(task.getQaOfId()))
