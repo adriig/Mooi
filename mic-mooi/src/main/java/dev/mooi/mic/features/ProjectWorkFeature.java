@@ -751,6 +751,7 @@ public class ProjectWorkFeature {
                 WorkItem item = lockedItem(projectId, id);
                 List<WorkTask> all = tasks.findByItemId(id);
                 for (WorkTask task : all) {
+                    if (task.getStatus() == TaskStatus.cancelled) continue;
                     if (task.getMergeSha() == null) continue;
                     boolean contained = outcome.containedTaskIds().contains(task.getId());
                     task.setInCurrentRelease(contained);
@@ -770,7 +771,8 @@ public class ProjectWorkFeature {
         }
 
         private static void recomputeDeployment(WorkItem item, List<WorkTask> all) {
-            List<WorkTask> development = all.stream().filter(task -> task.getQaOfId() == null).toList();
+            List<WorkTask> development = all.stream().filter(task -> task.getQaOfId() == null
+                    && task.getStatus() != TaskStatus.cancelled).toList();
             item.setInCurrentRelease(development.isEmpty()
                     || development.stream().anyMatch(task -> task.getInCurrentRelease() == null) ? null
                     : development.stream().allMatch(task -> Boolean.TRUE.equals(task.getInCurrentRelease())));
@@ -787,13 +789,17 @@ public class ProjectWorkFeature {
          * task merged, and every finished one was only cancelled by that close.
          */
         private static DeploymentPayload deployment(WorkItem item, List<WorkTask> all) {
-            boolean delivered = all.stream().anyMatch(task -> task.getQaOfId() == null && (task.getMergeSha() != null
+            boolean delivered = all.stream().anyMatch(task -> task.getQaOfId() == null
+                    && task.getStatus() != TaskStatus.cancelled && (task.getMergeSha() != null
                     || (task.getStatus() == TaskStatus.done && !ISSUE_CLOSED_REPORT.equals(task.getReport()))));
+            List<WorkTask> development = all.stream().filter(task -> task.getQaOfId() == null
+                    && task.getStatus() != TaskStatus.cancelled).toList();
             String state = item.getStatus() != ItemStatus.done ? "none"
                     : item.isIssueClosed() && !delivered ? "closed"
-                    : all.stream().anyMatch(task -> task.getQaOfId() == null
-                            && task.getStatus() == TaskStatus.done && task.getMergeSha() == null) ? "unknown"
-                    : item.getDeployedVersion() != null ? "deployed" : "pending";
+                    : development.stream().anyMatch(task -> task.getStatus() == TaskStatus.done
+                            && task.getMergeSha() == null) ? "unknown"
+                    : item.getDeployedVersion() != null ? "deployed"
+                    : development.isEmpty() ? "none" : "pending";
             return new DeploymentPayload(state, item.getDeployedVersion(), item.getDeployedAt(), item.getInCurrentRelease());
         }
 

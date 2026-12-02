@@ -1,4 +1,3 @@
-import { mergeCommits } from '@/features/work/lib/mergeCommits';
 import type { WorkColumn } from '@/features/work/types/WorkColumn';
 import type { WorkEntry } from '@/features/work/types/WorkEntry';
 import type { WorkIssue } from '@/features/work/types/WorkIssue';
@@ -19,7 +18,9 @@ const itemColumn = (item: WorkItem): WorkColumn => {
   if (item.status === 'running' || item.status === 'paused') return 'inProgress';
   if (item.status === 'done') {
     const state = item.deployment?.state;
-    return state === 'deployed' || state === 'unknown' ? 'deployed' : 'pendingDeploy';
+    return state === 'closed' ? 'closed'
+      : state === 'pending' ? 'pendingDeploy'
+        : 'deployed';
   }
   return 'defined';
 };
@@ -30,7 +31,7 @@ const itemColumn = (item: WorkItem): WorkColumn => {
  */
 const closedWithoutDelivery = (issue: WorkIssue, item: WorkItem | null): boolean =>
   item?.deployment?.state === 'closed'
-  || ((issue.stateReason === 'not_planned' || issue.stateReason === 'duplicate') && mergeCommits(item).length === 0);
+  || (!item && (issue.stateReason === 'not_planned' || issue.stateReason === 'duplicate'));
 
 /** The deployment an entry shows: a closed issue without a Mooi item is a legacy, unknown one. */
 export const entryDeployment = (entry: WorkEntry): WorkItemDeployment | null =>
@@ -47,7 +48,7 @@ export const workEntries = (items: WorkItem[], issues: WorkIssue[]): WorkEntry[]
     const item = byIssue.get(issue.number) ?? null;
     const definitionState = item?.definitionState ?? issue.definitionState;
     const column: WorkColumn = issue.state === 'open' && definitionState !== 'DEFINED' ? 'new'
-      : issue.state === 'closed' && closedWithoutDelivery(issue, item) ? 'closed'
+      : issue.state === 'closed' && (item ? item.deployment?.state === 'closed' : closedWithoutDelivery(issue, null)) ? 'closed'
         : item ? itemColumn(item)
           : issue.state === 'closed' ? 'deployed' : 'defined';
     return { key: `#${issue.number}`, kind: issue.kind, title: issue.title, column, item, issue };
