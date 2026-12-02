@@ -11,6 +11,7 @@ those carry information this service should forward verbatim.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -22,11 +23,25 @@ import httpx
 
 from mic_sessions.shared.auth import Caller, verify_access_token
 from mic_sessions.shared.env import get_settings
+from mic_sessions.shared.logging import CORRELATION_ID_HEADER, correlation_id_var
 from mic_sessions.shared.web import ApiException, get_http_client
 
 _SERVICE_TOKEN_HEADER = "X-Service-Token"
 # Renewed this long before expiry, so a call started on a still valid token never lands on an expired one.
 _RENEWAL_MARGIN_SECONDS = 120
+LOG = logging.getLogger("sessions.upstream")
+
+
+def _correlation_headers() -> dict[str, str]:
+    correlation_id = correlation_id_var.get()
+    return {CORRELATION_ID_HEADER: correlation_id} if correlation_id else {}
+
+
+def _log_upstream_failure(method: str, url: str, status: int) -> None:
+    # Log only the path, never query parameters, request/response bodies, or headers.
+    parsed = httpx.URL(url)
+    LOG.warning("Upstream failure service=mic-mooi method=%s path=%s status=%s correlation_id=%s",
+                method, parsed.path, status, correlation_id_var.get())
 
 
 @dataclass(frozen=True)
@@ -67,15 +82,18 @@ class GitIdentity:
 
 
 def _bearer(caller: Caller) -> dict[str, str]:
-    return {"Authorization": f"Bearer {caller.token}"}
+    return {"Authorization": f"Bearer {caller.token}", **_correlation_headers()}
 
 
 def _service_headers(caller: Caller | None) -> dict[str, str]:
     """`None` is this service acting on its own behalf, for the endpoints no player token may reach."""
-    return {**(_bearer(caller) if caller else {}), _SERVICE_TOKEN_HEADER: get_settings().service_token}
+    return {**(_bearer(caller) if caller else _correlation_headers()),
+            _SERVICE_TOKEN_HEADER: get_settings().service_token}
 
 
 def _raise_for_status(response: httpx.Response, not_found_message: str) -> None:
+    if response.status_code >= 400:
+        _log_upstream_failure(response.request.method, str(response.request.url), response.status_code)
     if response.status_code == 404:
         raise ApiException.not_found(not_found_message)
     if 400 <= response.status_code < 500:
@@ -93,6 +111,7 @@ async def _get(client: httpx.AsyncClient, url: str, headers: dict[str, str], not
     try:
         response = await client.get(url, headers=headers)
     except httpx.HTTPError:
+        _log_upstream_failure("GET", url, 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, not_found_message)
     return response.json()
@@ -192,6 +211,7 @@ async def delete_production_deployment(caller: Caller, project_id: UUID, operati
             f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/deployments/{operation_id}",
             headers=_service_headers(caller))
     except httpx.HTTPError:
+        _log_upstream_failure("DELETE", f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/deployments/{operation_id}", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Deployment not found")
 
@@ -202,6 +222,7 @@ async def write_production_recipe(caller: Caller, project_id: UUID, recipe: dict
             f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe/draft",
             headers=_service_headers(caller), json=recipe)
     except httpx.HTTPError:
+        _log_upstream_failure("PUT", f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe/draft", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Project not found")
     return response.json()
@@ -219,6 +240,7 @@ async def delete_production_recipe(caller: Caller, project_id: UUID) -> None:
             f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe",
             headers=_service_headers(caller))
     except httpx.HTTPError:
+        _log_upstream_failure("DELETE", f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Project not found")
 
@@ -237,6 +259,7 @@ async def write_production_environment(caller: Caller, project_id: UUID, values:
             f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe/environment",
             headers=_service_headers(caller), json={"values": values})
     except httpx.HTTPError:
+        _log_upstream_failure("PUT", f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/recipe/environment", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Project not found")
     return response.json()
@@ -252,6 +275,7 @@ async def start_production_deployment(caller: Caller, project_id: UUID, operatio
                   "releaseTag": release_tag, "releaseSha": release_sha, "targets": files.get("targets", []),
                   "files": {name: files[name] for name in ("manifest", "script", "statusScript")}})
     except httpx.HTTPError:
+        _log_upstream_failure("POST", f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/production/deployments", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Project not found")
 
@@ -277,6 +301,7 @@ async def _send(method: str, path: str, caller: Caller | None, not_found_message
         response = await get_http_client().request(method, f"{get_settings().mooi_api_base_url}{path}",
                                                     headers=_service_headers(caller), json=payload, params=params)
     except httpx.HTTPError:
+        _log_upstream_failure(method, f"{get_settings().mooi_api_base_url}{path}", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, not_found_message)
     return response.json() if response.content else None
@@ -343,6 +368,7 @@ async def send_analytics(caller: Caller, method: str, project_id: UUID, path: st
             timeout=90.0 if analysis_evidence else 40.0 if slow else 10.0,
         )
     except httpx.HTTPError:
+        _log_upstream_failure(method, f"{get_settings().mooi_api_base_url}/me/projects/{project_id}/analytics/{path}", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Analytics not found")
     return response.json() if response.content else None
@@ -408,6 +434,7 @@ async def reconcile_work_changes(live_sessions: list[str], advancing_items: list
             f"{get_settings().mooi_api_base_url}/internal/work/change-requests/reconcile",
             headers=_service_headers(None), json=live_sessions, params={"advancingItems": advancing_items})
     except httpx.HTTPError:
+        _log_upstream_failure("POST", f"{get_settings().mooi_api_base_url}/internal/work/change-requests/reconcile", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Change requests not found")
     return list(response.json().get("items") or [])
@@ -683,6 +710,7 @@ async def link_opencode(caller: Caller, token: str, account_label: str | None, n
             json={"token": token, "accountLabel": account_label, "name": name, "connectionId": connection_id},
         )
     except httpx.HTTPError:
+        _log_upstream_failure("POST", f"{get_settings().mooi_api_base_url}/me/agents/opencode/account-connection", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Could not save the OpenCode connection")
     return response.json()
@@ -697,6 +725,7 @@ async def link_antigravity(caller: Caller, token: str, account_label: str | None
             headers=_service_headers(caller), json={"token": token, "accountLabel": account_label, "name": name},
         )
     except httpx.HTTPError:
+        _log_upstream_failure("POST", f"{get_settings().mooi_api_base_url}/me/agents/antigravity/agent-connection", 0)
         raise ApiException.bad_gateway() from None
     _raise_for_status(response, "Could not save the Antigravity connection")
     return response.json()

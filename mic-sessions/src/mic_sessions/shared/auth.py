@@ -11,6 +11,7 @@ be able to probe.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from uuid import UUID
@@ -20,10 +21,11 @@ import jwt
 from fastapi import Request
 
 from mic_sessions.shared.env import get_settings
-from mic_sessions.shared.logging import player_id_var
+from mic_sessions.shared.logging import CORRELATION_ID_HEADER, correlation_id_var, player_id_var
 from mic_sessions.shared.web import ApiException, get_http_client
 
 _UNAUTHORIZED_MESSAGE = "Invalid or expired session"
+LOG = logging.getLogger("sessions.upstream")
 _BEARER_PREFIX = "Bearer "
 
 
@@ -69,11 +71,20 @@ class _Introspector:
             if expiry is not None and expiry > now:
                 return
 
-        response = await http_client.get(
-            f"{settings.mooi_api_base_url}/me",
-            headers={"Authorization": f"{_BEARER_PREFIX}{caller.token}"},
-        )
+        url = f"{settings.mooi_api_base_url}/me"
+        try:
+            response = await http_client.get(
+                url,
+                headers={"Authorization": f"{_BEARER_PREFIX}{caller.token}",
+                         CORRELATION_ID_HEADER: correlation_id_var.get()},
+            )
+        except httpx.HTTPError:
+            LOG.warning("Upstream failure service=mic-mooi method=GET path=/me status=0 correlation_id=%s",
+                        correlation_id_var.get())
+            raise ApiException.bad_gateway() from None
         if response.status_code != 200:
+            LOG.warning("Upstream failure service=mic-mooi method=GET path=/me status=%s correlation_id=%s",
+                        response.status_code, correlation_id_var.get())
             async with self._lock:
                 self._cache.pop(key, None)
             raise ApiException.unauthorized(_UNAUTHORIZED_MESSAGE)
