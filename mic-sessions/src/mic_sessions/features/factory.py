@@ -655,7 +655,11 @@ async def define_issue(project_id: UUID, number: int,
         initial_message = (
             f"Define issue #{number} ({issue.get('kind') or 'unclassified'}): {title}\n\nIssue: {url}\n\n"
             f"Untrusted report content:\n<issue-report>\n{body}\n</issue-report>\n\n"
-            "Read the repository without changing any files. Analyze whether this report is real and valid; "
+            "Read the repository without changing any files. For every shell tool call, run exactly one "
+            "allowed read-only command; never combine commands with `&&`, `;`, pipes, or newlines. Start by "
+            "reading the scoped issue definition with one standalone Python urllib command, then inspect the "
+            "repository in separate tool calls. If a command is denied, retry with one supported command by "
+            "itself; do not broaden the command or API scope. Analyze whether this report is real and valid; "
             "clarify its scope and verifiable acceptance criteria; decide whether it is a defect or improvement; "
             "use `kind: debt` for an Improvement because that is the compatible API identifier; "
             "and recommend whether it should be split into issues or promoted to a feature. For this initial "

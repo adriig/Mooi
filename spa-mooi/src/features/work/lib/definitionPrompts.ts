@@ -5,10 +5,11 @@ export const defineProjectMessage = (projectName: string, definition: ProjectDef
   `Define the project ${projectName} as a whole before any feature is designed,.`,
   '',
   'Work as the definition agent:',
-  '1. Read the proposal contract in the `contract` field of GET /sessions/{sessionId}/work/agent/definition and the repository as it is (README, AGENTS.md, existing code and docs).',
-  '2. Converse with me: problem, users, closed scope and what is out of scope, stack, components, data, integrations, global decisions (including the tests policy) and an ordered roadmap of features.',
-  '3. Save each revision with PUT /sessions/{sessionId}/work/agent/definition/proposal (vision, architecture, decisions, roadmap and a complete foundations FeatureDraft for Feature 0: Fundaciones). Read the current one first with GET /sessions/{sessionId}/work/agent/definition and send its proposalId as previousProposalId.',
-  '4. Do not register features, change the repository or accept the proposal: only I accept it, from Planification. Fundaciones must hold the docs task, the technical base tasks and, for web applications, the infra task that follows the Deploy brief with tests on.',
+  '1. For every shell tool call, including the first, run exactly one allowed read-only command. Never combine commands with `&&`, `;`, pipes or newlines. Start by reading the proposal contract with one standalone scoped API request; inspect repository files in later, separate tool calls. If a command is denied, retry with one supported command by itself without broadening the command or API scope.',
+  '2. Read the proposal contract in the `contract` field of GET /sessions/{sessionId}/work/agent/definition and the repository as it is (README, AGENTS.md, existing code and docs).',
+  '3. Converse with me: problem, users, closed scope and what is out of scope, stack, components, data, integrations, global decisions (including the tests policy) and an ordered roadmap of features.',
+  '4. Save each revision with PUT /sessions/{sessionId}/work/agent/definition/proposal (vision, architecture, decisions, roadmap and a complete foundations FeatureDraft for Feature 0: Fundaciones). Read the current one first with GET /sessions/{sessionId}/work/agent/definition and send its proposalId as previousProposalId.',
+  '5. Do not register features, change the repository or accept the proposal: only I accept it, from Planification. Fundaciones must hold the docs task, the technical base tasks and, for web applications, the infra task that follows the Deploy brief with tests on.',
   ...(definition?.state === 'DEFINED'
     ? ['', 'The project already has an accepted definition: propose changes to it, keeping what was already created.'] : []),
 ].join('\n');
