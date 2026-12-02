@@ -48,8 +48,8 @@ from typing import Annotated, Any, Literal, overload
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field
 
 from mic_sessions import contracts
 from mic_sessions.features import agent_connections, sessions
@@ -92,6 +92,167 @@ EVENT_WORK_DEFINITION = "work.definition"
 EVENT_WORK_DEFINITION_PROJECT = "work.definition.project"
 
 Json = dict[str, Any]
+
+
+class InputModel(BaseModel):
+    """Strict HTTP input contract: reject unknown fields rather than forwarding arbitrary JSON."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    def payload(self) -> Json:
+        return self.model_dump(mode="json", exclude_unset=True)
+
+
+class WorkSettingsInput(InputModel):
+    quotaLimit: int | None = Field(default=None, ge=10, le=100)
+    maxAttempts: int | None = Field(default=None, ge=1, le=10)
+    maxQaRounds: int | None = Field(default=None, ge=0, le=10)
+    maxResolutions: int | None = Field(default=None, ge=0, le=5)
+    contextHandoffPercent: int | None = Field(default=None, ge=20, le=90)
+    stallTurns: int | None = Field(default=None, ge=1, le=10)
+
+
+class DefinitionRevisionInput(InputModel):
+    proposalId: UUID | None = None
+
+
+class AssignmentInput(InputModel):
+    provider: str | None = Field(default=None, max_length=32)
+    connectionId: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=128)
+    effort: str | None = Field(default=None, max_length=32)
+
+
+class QaInput(InputModel):
+    description: str | None = Field(default=None, max_length=20_000)
+    acceptance: str | None = Field(default=None, max_length=20_000)
+    assignment: AssignmentInput | None = None
+
+
+class TaskSettingsInput(InputModel):
+    acceptance: str | None = Field(default=None, max_length=20_000)
+    assignment: AssignmentInput | None = None
+    alternatives: list[AssignmentInput] | None = Field(default=None, max_length=5)
+    autoMerge: bool | None = None
+    tests: bool | None = None
+    qa: QaInput | None = None
+
+
+class TaskInput(InputModel):
+    key: str | None = Field(default=None, max_length=64)
+    title: str = Field(min_length=1, max_length=300)
+    category: Literal["ux", "dev", "qa", "infra", "docs"]
+    description: str | None = Field(default=None, max_length=50_000)
+    acceptance: str | None = Field(default=None, max_length=20_000)
+    assignment: AssignmentInput | None = None
+    alternatives: list[AssignmentInput] | None = Field(default=None, max_length=5)
+    autoMerge: bool | None = None
+    tests: bool | None = None
+    qa: QaInput | None = None
+    dependsOn: list[str] | None = Field(default=None, max_length=100)
+
+
+class FeatureInput(InputModel):
+    title: str = Field(min_length=1, max_length=300)
+    spec: str | None = Field(default=None, max_length=50_000)
+    dependsOn: UUID | None = None
+    tasks: list[TaskInput] = Field(min_length=1, max_length=100)
+
+
+class ItemUpdateInput(InputModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    spec: str | None = Field(default=None, max_length=50_000)
+    dependsOn: str | None = Field(default=None, max_length=64)
+
+
+class TaskUpdateInput(InputModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    category: Literal["ux", "dev", "qa", "infra", "docs"] | None = None
+    description: str | None = Field(default=None, max_length=50_000)
+    acceptance: str | None = Field(default=None, max_length=20_000)
+    assignment: AssignmentInput | None = None
+    alternatives: list[AssignmentInput] | None = Field(default=None, max_length=5)
+    autoMerge: bool | None = None
+    tests: bool | None = None
+    dependsOn: list[str] | None = Field(default=None, max_length=100)
+
+
+class IssueInput(InputModel):
+    kind: Literal["defect", "debt"]
+    title: str = Field(min_length=1, max_length=300)
+    body: str | None = Field(default=None, max_length=60_000)
+    task: TaskSettingsInput | None = None
+
+    def payload(self) -> Json:
+        return self.model_dump(mode="json", exclude_unset=True)
+
+
+class DefinitionPartInput(InputModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(min_length=1, max_length=50_000)
+    acceptance: str = Field(min_length=1, max_length=20_000)
+    kind: Literal["defect", "debt"]
+    category: Literal["ux", "dev", "infra", "docs"]
+
+
+class ProjectDecisionInput(InputModel):
+    decision: str = Field(min_length=1, max_length=2_000)
+    reason: str = Field(min_length=1, max_length=4_000)
+    affects: str = Field(min_length=1, max_length=2_000)
+
+
+class RoadmapEntryInput(InputModel):
+    key: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$", min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=300)
+    goal: str = Field(min_length=1, max_length=20_000)
+    dependsOn: list[str] = Field(default_factory=list, max_length=50)
+
+
+class IssueUpdateInput(InputModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    body: str | None = Field(default=None, max_length=60_000)
+    state: Literal["open", "closed"] | None = None
+    stateReason: Literal["completed", "not_planned"] | None = None
+
+
+class ChangeRequestInput(InputModel):
+    request: str = Field(min_length=1, max_length=20_000)
+
+
+class ChangeDecisionInput(InputModel):
+    decision: Literal["accept", "retry", "reject"]
+    userConfirmed: bool | None = None
+
+
+class DefinitionProposalInput(InputModel):
+    proposalId: UUID
+    previousProposalId: UUID | None = None
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(max_length=50_000)
+    valid: bool
+    acceptance: str = Field(max_length=20_000)
+    kind: Literal["defect", "debt"]
+    category: Literal["ux", "dev", "infra", "docs"]
+    breakdown: list[DefinitionPartInput] | None = Field(default=None, max_length=20)
+    feature: FeatureInput | None = None
+
+
+class ProjectProposalInput(InputModel):
+    proposalId: UUID
+    previousProposalId: UUID | None = None
+    vision: str = Field(min_length=1, max_length=40_000)
+    architecture: str = Field(min_length=1, max_length=40_000)
+    decisions: list[ProjectDecisionInput] = Field(max_length=100)
+    roadmap: list[RoadmapEntryInput] = Field(max_length=50)
+    foundations: FeatureInput
+
+
+class RoadmapLinkInput(InputModel):
+    featureId: UUID | None = None
+
+
+class DefinitionSessionOptions(InputModel):
+    interactive: bool = False
 
 
 @overload
@@ -404,9 +565,9 @@ async def work_settings(project_id: UUID, caller: Annotated[Caller, Depends(curr
 
 
 @router.put("/projects/{project_id}/work/settings")
-async def save_work_settings(project_id: UUID, settings: Annotated[Json, Body()],
+async def save_work_settings(project_id: UUID, settings: WorkSettingsInput,
                              caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _save_settings(caller, project_id, settings)
+    return await _save_settings(caller, project_id, settings.payload())
 
 
 @router.get("/projects/{project_id}/work")
@@ -420,21 +581,21 @@ async def project_definition(project_id: UUID, caller: Annotated[Caller, Depends
 
 
 @router.put("/projects/{project_id}/work/definition/proposal")
-async def propose_project_definition(project_id: UUID, proposal: Annotated[Json, Body()],
+async def propose_project_definition(project_id: UUID, proposal: ProjectProposalInput,
                                      caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_project_definition(caller, project_id, "PUT", "/proposal", proposal)
+    return await _change_project_definition(caller, project_id, "PUT", "/proposal", proposal.payload())
 
 
 @router.post("/projects/{project_id}/work/definition/accept")
-async def accept_project_definition(project_id: UUID, revision: Annotated[Json, Body()],
+async def accept_project_definition(project_id: UUID, revision: DefinitionRevisionInput,
                                     caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_project_definition(caller, project_id, "POST", "/accept", revision)
+    return await _change_project_definition(caller, project_id, "POST", "/accept", revision.payload())
 
 
 @router.post("/projects/{project_id}/work/definition/reopen")
-async def reopen_project_definition(project_id: UUID, revision: Annotated[Json, Body()],
+async def reopen_project_definition(project_id: UUID, revision: DefinitionRevisionInput,
                                     caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_project_definition(caller, project_id, "POST", "/reopen", revision)
+    return await _change_project_definition(caller, project_id, "POST", "/reopen", revision.payload())
 
 
 @router.get("/projects/{project_id}/work/issues")
@@ -443,9 +604,9 @@ async def project_issues(project_id: UUID, caller: Annotated[Caller, Depends(cur
 
 
 @router.post("/projects/{project_id}/work/features", status_code=status.HTTP_201_CREATED)
-async def create_feature(project_id: UUID, draft: Annotated[Json, Body()],
+async def create_feature(project_id: UUID, draft: FeatureInput,
                          caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _create_feature(caller, project_id, draft)
+    return await _create_feature(caller, project_id, draft.payload())
 
 
 @router.get("/projects/{project_id}/work/items/{item_id}/change-requests")
@@ -455,21 +616,21 @@ async def change_requests(project_id: UUID, item_id: UUID,
 
 
 @router.post("/projects/{project_id}/work/items/{item_id}/change-requests", status_code=status.HTTP_201_CREATED)
-async def request_change(project_id: UUID, item_id: UUID, draft: Annotated[Json, Body()],
+async def request_change(project_id: UUID, item_id: UUID, draft: ChangeRequestInput,
                          caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _request_change(caller, project_id, item_id, draft)
+    return await _request_change(caller, project_id, item_id, draft.payload())
 
 
 @router.post("/projects/{project_id}/work/items/{item_id}/change-requests/{change_id}/decision")
-async def decide_change(project_id: UUID, item_id: UUID, change_id: UUID, decision: Annotated[Json, Body()],
+async def decide_change(project_id: UUID, item_id: UUID, change_id: UUID, decision: ChangeDecisionInput,
                         caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _decide_change(caller, project_id, item_id, change_id, decision)
+    return await _decide_change(caller, project_id, item_id, change_id, decision.payload())
 
 
 @router.patch("/projects/{project_id}/work/items/{item_id}")
-async def update_item(project_id: UUID, item_id: UUID, update: Annotated[Json, Body()],
+async def update_item(project_id: UUID, item_id: UUID, update: ItemUpdateInput,
                       caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _update_item(caller, project_id, item_id, update)
+    return await _update_item(caller, project_id, item_id, update.payload())
 
 
 @router.delete("/projects/{project_id}/work/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -480,15 +641,15 @@ async def delete_item(project_id: UUID, item_id: UUID, caller: Annotated[Caller,
 
 
 @router.post("/projects/{project_id}/work/items/{item_id}/tasks")
-async def add_task(project_id: UUID, item_id: UUID, draft: Annotated[Json, Body()],
+async def add_task(project_id: UUID, item_id: UUID, draft: TaskInput,
                    caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _add_task(caller, project_id, item_id, draft)
+    return await _add_task(caller, project_id, item_id, draft.payload())
 
 
 @router.patch("/projects/{project_id}/work/items/{item_id}/tasks/{task_id}")
-async def update_task(project_id: UUID, item_id: UUID, task_id: UUID, update: Annotated[Json, Body()],
+async def update_task(project_id: UUID, item_id: UUID, task_id: UUID, update: TaskUpdateInput,
                       caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _update_task(caller, project_id, item_id, task_id, update)
+    return await _update_task(caller, project_id, item_id, task_id, update.payload())
 
 
 @router.post("/projects/{project_id}/work/items/{item_id}/tasks/{task_id}/retry")
@@ -546,16 +707,16 @@ async def pause_item(project_id: UUID, item_id: UUID, caller: Annotated[Caller, 
 
 
 @router.post("/projects/{project_id}/work/issues", status_code=status.HTTP_201_CREATED)
-async def create_issue(project_id: UUID, draft: Annotated[Json, Body()],
+async def create_issue(project_id: UUID, draft: IssueInput,
                        caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _create_issue(caller, project_id, draft)
+    return await _create_issue(caller, project_id, draft.payload())
 
 
 @router.patch("/projects/{project_id}/work/issues/{number}")
-async def update_issue(project_id: UUID, number: int, update: Annotated[Json, Body()],
+async def update_issue(project_id: UUID, number: int, update: IssueUpdateInput,
                        caller: Annotated[Caller, Depends(current_caller)]) -> Json:
     async with _lock_for(_project_locks, project_id):
-        changed = await mooi.send_work(caller, "PATCH", project_id, f"/issues/{number}", update, github=True) or {}
+        changed = await mooi.send_work(caller, "PATCH", project_id, f"/issues/{number}", update.payload(), github=True) or {}
         _publish_issue(caller.player_id, project_id, changed.get("issue"))
         _publish_item(caller.player_id, changed.get("item"))
         return changed
@@ -621,19 +782,20 @@ async def _definition_assignment(caller: Caller, project_id: UUID) -> Json:
 @router.post("/projects/{project_id}/work/issues/{number}/define", status_code=status.HTTP_201_CREATED)
 async def define_issue(project_id: UUID, number: int,
                        caller: Annotated[Caller, Depends(current_caller)],
-                       options: Annotated[Json, Body()] = {}) -> Json:
+                       options: DefinitionSessionOptions | None = None) -> Json:
     """Create or reopen a scoped issue-definition conversation with an economical valid assignment."""
+    options = options or DefinitionSessionOptions()
     for existing in get_registry().list_for(caller.player_id, project_id):
         if (existing.kind == "definition" and existing.definition_issue_number == number
                 and not existing.closing):
-            if options.get("interactive"):
+            if options.interactive:
                 existing.definition_auto_close = False
             return existing.to_payload().model_dump(mode="json")
     async with _lock_for(_project_locks, project_id):
         for existing in get_registry().list_for(caller.player_id, project_id):
             if (existing.kind == "definition" and existing.definition_issue_number == number
                     and not existing.closing):
-                if options.get("interactive"):
+                if options.interactive:
                     existing.definition_auto_close = False
                 return existing.to_payload().model_dump(mode="json")
         issue_result = await mooi.fetch_issues(caller, project_id)
@@ -647,7 +809,7 @@ async def define_issue(project_id: UUID, number: int,
         current_definition = await mooi.send_work(
             caller, "GET", project_id, f"/issues/{number}/definition", github=True
         ) or {}
-        if current_definition.get("proposal") and not options.get("interactive"):
+        if current_definition.get("proposal") and not options.interactive:
             raise ApiException.conflict("This issue already has a proposal; review or reopen it")
         title = str(issue.get("title") or f"Issue #{number}")
         body = str(issue.get("body") or "")
@@ -677,7 +839,7 @@ async def define_issue(project_id: UUID, number: int,
         session = await sessions._open_session(CreateSessionRequest(
             projectId=project_id, provider=assignment["provider"], connectionId=assignment["connectionId"],
             model=assignment["model"], effort=assignment["effort"], kind="definition",
-            definitionAutoClose=not bool(options.get("interactive")),
+            definitionAutoClose=not options.interactive,
             definitionIssueNumber=number, initialMessage=initial_message,
         ), caller)
         return session.to_payload().model_dump(mode="json")
@@ -690,21 +852,21 @@ async def issue_definition(project_id: UUID, number: int,
 
 
 @router.put("/projects/{project_id}/work/issues/{number}/definition/proposal")
-async def propose_issue_definition(project_id: UUID, number: int, proposal: Annotated[Json, Body()],
+async def propose_issue_definition(project_id: UUID, number: int, proposal: DefinitionProposalInput,
                                    caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_definition(caller, project_id, number, "proposal", proposal)
+    return await _change_definition(caller, project_id, number, "proposal", proposal.payload())
 
 
 @router.post("/projects/{project_id}/work/issues/{number}/definition/accept")
-async def accept_issue_definition(project_id: UUID, number: int, revision: Annotated[Json, Body()],
+async def accept_issue_definition(project_id: UUID, number: int, revision: DefinitionRevisionInput,
                                   caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_definition(caller, project_id, number, "accept", revision)
+    return await _change_definition(caller, project_id, number, "accept", revision.payload())
 
 
 @router.post("/projects/{project_id}/work/issues/{number}/definition/reopen")
-async def reopen_issue_definition(project_id: UUID, number: int, revision: Annotated[Json, Body()],
+async def reopen_issue_definition(project_id: UUID, number: int, revision: DefinitionRevisionInput,
                                   caller: Annotated[Caller, Depends(current_caller)]) -> Json:
-    return await _change_definition(caller, project_id, number, "reopen", revision)
+    return await _change_definition(caller, project_id, number, "reopen", revision.payload())
 
 
 # --- session agents ------------------------------------------------------------------------------
@@ -776,20 +938,20 @@ async def agent_change_requests(session_id: UUID, item_id: UUID, request: Reques
 
 @router.post("/sessions/{session_id}/work/agent/items/{item_id}/change-requests", status_code=status.HTTP_201_CREATED)
 async def agent_request_change(session_id: UUID, item_id: UUID, request: Request,
-                               draft: Annotated[Json, Body()]) -> Json:
+                               draft: ChangeRequestInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    return await _request_change(caller, session.project_id, item_id, draft)
+    return await _request_change(caller, session.project_id, item_id, draft.payload())
 
 
 @router.post("/sessions/{session_id}/work/agent/items/{item_id}/change-requests/{change_id}/decision")
 async def agent_decide_change(session_id: UUID, item_id: UUID, change_id: UUID, request: Request,
-                              decision: Annotated[Json, Body()]) -> Json:
+                              decision: ChangeDecisionInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    if decision.get("userConfirmed") is not True:
+    if decision.userConfirmed is not True:
         raise ApiException.conflict("A change decision requires explicit user confirmation (userConfirmed: true)")
-    return await _decide_change(caller, session.project_id, item_id, change_id, decision)
+    return await _decide_change(caller, session.project_id, item_id, change_id, decision.payload())
 
 
 @router.post("/sessions/{session_id}/work/agent/items/{item_id}/change-requests/{change_id}/report")
@@ -911,38 +1073,41 @@ async def agent_qa_handoff(session_id: UUID, request: Request) -> Json:
 
 
 @router.post("/sessions/{session_id}/work/agent/features", status_code=status.HTTP_201_CREATED)
-async def agent_create_feature(session_id: UUID, request: Request, draft: Annotated[Json, Body()]) -> Json:
+async def agent_create_feature(session_id: UUID, request: Request, draft: FeatureInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    return await _create_feature(caller, session.project_id, draft)
+    return await _create_feature(caller, session.project_id, draft.payload())
 
 
 @router.patch("/sessions/{session_id}/work/agent/items/{item_id}")
-async def agent_update_item(session_id: UUID, item_id: UUID, request: Request, update: Annotated[Json, Body()]) -> Json:
+async def agent_update_item(session_id: UUID, item_id: UUID, request: Request, update: ItemUpdateInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
-    staged = await _stage_analyst(session_id, item_id, {"kind": "spec", "item": update})
+    update_data = update.payload()
+    staged = await _stage_analyst(session_id, item_id, {"kind": "spec", "item": update_data})
     if staged is not None:
         return staged
-    return await _update_item(caller, session.project_id, item_id, update)
+    return await _update_item(caller, session.project_id, item_id, update_data)
 
 
 @router.post("/sessions/{session_id}/work/agent/items/{item_id}/tasks")
-async def agent_add_task(session_id: UUID, item_id: UUID, request: Request, draft: Annotated[Json, Body()]) -> Json:
+async def agent_add_task(session_id: UUID, item_id: UUID, request: Request, draft: TaskInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
-    staged = await _stage_analyst(session_id, item_id, {"kind": "add_task", "draft": draft})
+    draft_data = draft.payload()
+    staged = await _stage_analyst(session_id, item_id, {"kind": "add_task", "draft": draft_data})
     if staged is not None:
         return staged
-    return await _add_task(caller, session.project_id, item_id, draft)
+    return await _add_task(caller, session.project_id, item_id, draft_data)
 
 
 @router.patch("/sessions/{session_id}/work/agent/items/{item_id}/tasks/{task_id}")
 async def agent_update_task(session_id: UUID, item_id: UUID, task_id: UUID, request: Request,
-                            update: Annotated[Json, Body()]) -> Json:
+                            update: TaskUpdateInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
-    staged = await _stage_analyst(session_id, item_id, {"kind": "update_task", "taskId": str(task_id), "task": update})
+    update_data = update.payload()
+    staged = await _stage_analyst(session_id, item_id, {"kind": "update_task", "taskId": str(task_id), "task": update_data})
     if staged is not None:
         return staged
-    return await _update_task(caller, session.project_id, item_id, task_id, update)
+    return await _update_task(caller, session.project_id, item_id, task_id, update_data)
 
 
 @router.post("/sessions/{session_id}/work/agent/items/{item_id}/tasks/{task_id}/retry")
@@ -984,10 +1149,10 @@ async def agent_delete_task(session_id: UUID, item_id: UUID, task_id: UUID, requ
 
 
 @router.post("/sessions/{session_id}/work/agent/issues", status_code=status.HTTP_201_CREATED)
-async def agent_create_issue(session_id: UUID, request: Request, draft: Annotated[Json, Body()]) -> Json:
+async def agent_create_issue(session_id: UUID, request: Request, draft: IssueInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    return await _create_issue(caller, session.project_id, draft)
+    return await _create_issue(caller, session.project_id, draft.payload())
 
 
 @router.get("/sessions/{session_id}/work/agent/issues/{number}/definition")
@@ -1002,16 +1167,16 @@ async def agent_issue_definition(session_id: UUID, number: int, request: Request
 
 @router.put("/sessions/{session_id}/work/agent/issues/{number}/definition/proposal")
 async def agent_propose_issue_definition(session_id: UUID, number: int, request: Request,
-                                         proposal: Annotated[Json, Body()]) -> Json:
+                                         proposal: DefinitionProposalInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "definition")
     if session.definition_issue_number != number:
         raise ApiException.not_found("Not found")
-    return await _change_definition(caller, session.project_id, number, "proposal", proposal)
+    return await _change_definition(caller, session.project_id, number, "proposal", proposal.payload())
 
 
 @router.patch("/sessions/{session_id}/work/agent/issues/{number}/tasks/{task_id}")
 async def agent_update_definition_task(session_id: UUID, number: int, task_id: UUID, request: Request,
-                                       update: Annotated[Json, Body()]) -> Json:
+                                       update: TaskUpdateInput) -> Json:
     """Let Define edit only an existing task belonging to its issue, without accepting the definition."""
     session, caller = await sessions._agent_access(session_id, request, "definition")
     if session.definition_issue_number != number:
@@ -1026,7 +1191,7 @@ async def agent_update_definition_task(session_id: UUID, number: int, task_id: U
         raise ApiException.not_found("Task not found")
     if task.get("status") in ("running", "merging", "resolving"):
         raise ApiException.conflict("An active task cannot be edited while defining its issue")
-    return await _update_task(caller, session.project_id, UUID(item["id"]), task_id, update)
+    return await _update_task(caller, session.project_id, UUID(item["id"]), task_id, update.payload())
 
 
 async def _project_definition_access(session_id: UUID, request: Request) -> tuple[Session, Caller]:
@@ -1046,18 +1211,18 @@ async def agent_project_definition(session_id: UUID, request: Request) -> Json:
 
 @router.put("/sessions/{session_id}/work/agent/definition/proposal")
 async def agent_propose_project_definition(session_id: UUID, request: Request,
-                                           proposal: Annotated[Json, Body()]) -> Json:
+                                           proposal: ProjectProposalInput) -> Json:
     session, caller = await _project_definition_access(session_id, request)
     _analyst_guard(session_id)
-    return await _change_project_definition(caller, session.project_id, "PUT", "/proposal", proposal)
+    return await _change_project_definition(caller, session.project_id, "PUT", "/proposal", proposal.payload())
 
 
 @router.put("/sessions/{session_id}/work/agent/definition/roadmap/{key}")
-async def agent_link_roadmap(session_id: UUID, key: str, request: Request, link: Annotated[Json, Body()]) -> Json:
+async def agent_link_roadmap(session_id: UUID, key: str, request: Request, link: RoadmapLinkInput) -> Json:
     """Links a roadmap entry to the feature this orchestrator designed for it."""
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    return await _change_project_definition(caller, session.project_id, "PUT", f"/roadmap/{quote(key, safe='')}", link)
+    return await _change_project_definition(caller, session.project_id, "PUT", f"/roadmap/{quote(key, safe='')}", link.payload())
 
 
 @router.get("/sessions/{session_id}/work/agent/settings")
@@ -1067,10 +1232,10 @@ async def agent_work_settings(session_id: UUID, request: Request) -> Json:
 
 
 @router.put("/sessions/{session_id}/work/agent/settings")
-async def agent_save_work_settings(session_id: UUID, request: Request, settings: Annotated[Json, Body()]) -> Json:
+async def agent_save_work_settings(session_id: UUID, request: Request, settings: WorkSettingsInput) -> Json:
     session, caller = await sessions._agent_access(session_id, request, "session")
     _analyst_guard(session_id)
-    return await _save_settings(caller, session.project_id, settings)
+    return await _save_settings(caller, session.project_id, settings.payload())
 
 
 @router.post("/sessions/{session_id}/work/agent/task", status_code=status.HTTP_204_NO_CONTENT)
