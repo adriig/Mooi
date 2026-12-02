@@ -149,6 +149,10 @@ def definition_api_command(command: Any, api_prefix: str | None, workspace: Path
         if isinstance(node, ast.Name):
             return node.id
         if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id == "__import__":
+                module = literal(node.value.args[0]) if node.value.args else None
+                return f"{module}.{node.attr}" if module == "urllib.request" else ""
             parent = dotted(node.value)
             return f"{parent}.{node.attr}" if parent else ""
         return ""
@@ -161,7 +165,14 @@ def definition_api_command(command: Any, api_prefix: str | None, workspace: Path
         if not isinstance(node, ast.Call):
             continue
         function = dotted(node.func)
-        if function in ("urllib.request.Request", "Request"):
+        if function == "__import__":
+            module = literal(node.args[0]) if node.args else None
+            fromlist_node = next((item.value for item in node.keywords if item.arg == "fromlist"), None)
+            fromlist = ([literal(item) for item in fromlist_node.elts]
+                        if isinstance(fromlist_node, ast.List) else None)
+            if module != "urllib.request" or fromlist != ["Request"]:
+                return False
+        elif function in ("urllib.request.Request", "Request"):
             url = literal(node.args[0]) if node.args else None
             method = next((literal(item.value) for item in node.keywords if item.arg == "method"), "GET")
             if not isinstance(url, str) or not isinstance(method, str):
