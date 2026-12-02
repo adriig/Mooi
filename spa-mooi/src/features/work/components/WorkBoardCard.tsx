@@ -9,7 +9,7 @@ import { RestartCleanControl } from '@/features/work/components/RestartCleanCont
 import { IssueDefinitionProposalDialog } from '@/features/work/components/IssueDefinitionProposalDialog';
 import { useIssueDefinition } from '@/features/work/hooks/useIssueDefinition';
 import { useProjectWork } from '@/features/work/hooks/useProjectWork';
-import { canRestartTaskClean } from '@/features/work/lib/cleanRestart';
+import { canRestartTaskClean, cleanRestartCopy } from '@/features/work/lib/cleanRestart';
 import type { WorkEntry } from '@/features/work/types/WorkEntry';
 import type { Project } from '@/features/projects/types/Project';
 
@@ -26,15 +26,15 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
   const navigate = useNavigate();
   const [defining, setDefining] = useState(false);
   const [defineError, setDefineError] = useState<string | null>(null);
-  const [restartMessage, setRestartMessage] = useState<string | null>(null);
+  const [restartMessage, setRestartMessage] = useState<{ taskId: string; text: string } | null>(null);
   const [reviewing, setReviewing] = useState(false);
   const definitionSession = useSessionsStore((state) => state.sessions.find((session) => session.projectId === project.id
     && session.kind === 'definition' && session.definitionIssueNumber === entry.issue?.number && session.status !== 'closed'));
   const activeDefinitionSession = definitionSession && definitionSession.status !== 'failed' ? definitionSession : null;
-  const definition = useIssueDefinition(project.id, entry.issue?.number ?? 0, entry.column === 'new' && Boolean(entry.issue));
-  const pendingProposal = Boolean(definition.definition?.proposal
-    && definition.definition.proposal.proposalId !== definition.definition.accepted?.proposalId);
+  // Cards only need to know whether a proposal exists (`hasProposal`); the full definition is read on review.
+  const definition = useIssueDefinition(project.id, entry.issue?.number ?? 0, reviewing && Boolean(entry.issue));
   const start = async () => {
+    setRestartMessage(null);
     const item = entry.item ?? (entry.issue ? await run(() => ensureIssueItem(project.id, entry.issue!.number)) : null);
     if (item) await run(() => startWorkItem(project.id, item.id));
   };
@@ -67,27 +67,28 @@ export const WorkBoardCard = ({ project, entry, onOpen, onViewBoard }: WorkBoard
       }}
       definitionStatus={entry.issue?.hasProposal ? null : activeDefinitionSession ? 'defining' : definitionSession?.status === 'failed' ? 'failed' : null}
       onReviewProposal={() => setReviewing(true)}
-      onPause={() => { if (entry.item) void run(() => pauseWorkItem(project.id, entry.item!.id)); }} />
+      onPause={() => { setRestartMessage(null); if (entry.item) void run(() => pauseWorkItem(project.id, entry.item!.id)); }} />
     {entry.item?.tasks.filter(canRestartTaskClean).map((task) => (
       <div key={task.id} className="flex flex-wrap items-center gap-2 px-1.5">
         <span className="min-w-0 flex-1 truncate text-xs text-ink-muted">{task.title}</span>
         <RestartCleanControl task={task} busy={busy || defining}
           onRestart={async () => {
+            setRestartMessage(null);
             const success = Boolean(await run(() => restartWorkTaskClean(project.id, entry.item!.id, task.id)));
-            if (success) setRestartMessage('Task restarted from a clean workspace.');
+            if (success) setRestartMessage({ taskId: task.id, text: cleanRestartCopy().success });
             return success;
           }} />
       </div>
     ))}
-    {restartMessage ? <p role="status" className="mx-1.5 text-xs text-success">{restartMessage}</p> : null}
+    {restartMessage ? <p role="status" className="mx-1.5 text-xs text-success">{restartMessage.text}</p> : null}
     {actionError ? <p role="alert" className="mx-1.5 rounded-control bg-danger-soft px-2 py-1.5 text-xs text-danger">{actionError}</p> : null}
     {reviewing && entry.issue ? <IssueDefinitionProposalDialog issueNumber={entry.issue.number} definition={definition.definition}
-      busy={definition.busy || defining} error={definition.error} onAccept={(proposalId) => { void definition.accept(proposalId); }}
+      busy={definition.busy || defining} loading={definition.loading} error={definition.error} onAccept={(proposalId) => { void definition.accept(proposalId); }}
       onReopen={(proposalId) => { void reopen(proposalId); }} onDefine={() => { setReviewing(false); void define(true); }}
       onClose={() => { setReviewing(false); definition.clearError(); }} /> : null}
-    {!entry.issue?.hasProposal ? pendingProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p>
+    {entry.column === 'new' && entry.issue?.hasProposal ? <p role="status" className="mx-1.5 text-xs text-success">Proposal ready to review.</p>
       : definitionSession?.status === 'failed' ? <p role="status" className="mx-1.5 text-xs text-danger">Definition failed; retry to reopen the session.</p>
-        : null : null}
+        : null}
     {defineError ? <div role="alert" className="mt-1 flex items-center justify-between gap-2 rounded-control bg-danger-soft px-2 py-1.5 text-xs text-danger">
       <span>{defineError}</span><button type="button" className="font-semibold underline" onClick={() => { void define(); }}>Retry</button>
     </div> : null}

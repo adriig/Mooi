@@ -9,6 +9,7 @@ import type { AgentConnection } from '@/features/agents/types/AgentConnection';
 import {
   createFollowUpIssue, deleteWorkTask, pauseWorkItem, reassignWorkTasks, restartWorkTaskClean, retryWorkTask, startWorkItem, updateWorkTask,
 } from '@/features/work/api/workApi';
+import { cleanRestartCopy } from '@/features/work/lib/cleanRestart';
 import { TaskEditor } from '@/features/work/components/TaskEditor';
 import { TaskNode, type TaskFlowNode } from '@/features/work/components/TaskNode';
 import { WorkRunButton } from '@/features/work/components/WorkRunButton';
@@ -107,6 +108,8 @@ export const WorkBoard = ({ projectId, connections }: WorkBoardProps) => {
   const feature = selectableFeatures.find((item) => item.id === requested) ?? selectableFeatures[0] ?? null;
   const tasks = useMemo(() => feature?.tasks ?? [], [feature]);
   const openTask = tasks.find((task) => task.id === openTaskId) ?? null;
+  // Each message belongs to the action that produced it: another task or action drops it.
+  useEffect(() => { setRestartMessage(null); setReassignMessage(null); }, [openTaskId, feature?.id]);
   const updateFeatureSelection = (featureId: string | undefined, includeCompleted: boolean) => {
     setSearchParams({
       tab: 'board',
@@ -170,6 +173,8 @@ export const WorkBoard = ({ projectId, connections }: WorkBoardProps) => {
     task.status === 'planned' || task.status === 'queued'
     || (task.status === 'attention' && task.sessionId === null));
   const recalculate = async () => {
+    setRestartMessage(null);
+    setReassignMessage(null);
     const result = await run(() => reassignWorkTasks(projectId, feature.id));
     setConfirmReassign(false);
     if (result) {
@@ -212,7 +217,7 @@ export const WorkBoard = ({ projectId, connections }: WorkBoardProps) => {
             onPause={() => { void run(() => pauseWorkItem(projectId, feature.id)); }} />
           <Button size="sm" variant="secondary" ariaLabel="Recalculate task assignments"
             disabled={busy || !hasReassignableTasks}
-            onClick={() => { setReassignMessage(null); setConfirmReassign(true); }}>
+            onClick={() => { setReassignMessage(null); setRestartMessage(null); setConfirmReassign(true); }}>
             <RefreshCw className="size-4" /> <span className="hidden sm:inline">Recalculate assignments</span>
             <span className="sm:hidden">Recalculate</span>
           </Button>
@@ -247,8 +252,10 @@ export const WorkBoard = ({ projectId, connections }: WorkBoardProps) => {
             onSave={(update) => run(() => updateWorkTask(projectId, feature.id, openTask.id, update))}
             onDelete={() => { void run(() => deleteWorkTask(projectId, feature.id, openTask.id)); setOpenTaskId(null); }}
             onRestartClean={async () => {
+              setReassignMessage(null);
+              setRestartMessage(null);
               const success = Boolean(await run(() => restartWorkTaskClean(projectId, feature.id, openTask.id)));
-              if (success) setRestartMessage('Tarea reiniciada desde cero.');
+              if (success) setRestartMessage(cleanRestartCopy().success);
               return success;
             }}
             onCreateFollowUp={async (kind) =>

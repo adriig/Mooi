@@ -168,6 +168,12 @@ export const useLiveStore = create<LiveState>((set) => ({
     work: { ...state.work, [item.projectId]: upsertItem(state.work[item.projectId], item) },
   })),
 
+  removeWorkItem: (projectId, itemId) => set((state) => {
+    const current = state.work[projectId];
+    if (!current?.items) return state;
+    return { work: { ...state.work, [projectId]: { ...current, items: current.items.filter((item) => item.id !== itemId) } } };
+  }),
+
   adoptWorkSettings: (projectId, settings) => set((state) => ({
     workSettings: { ...state.workSettings, [projectId]: settings },
   })),

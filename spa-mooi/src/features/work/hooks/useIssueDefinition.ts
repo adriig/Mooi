@@ -12,6 +12,7 @@ export const useIssueDefinition = (projectId: string, number: number, enabled = 
   const definition = useLiveStore((live) => live.work[projectId]?.issueDefinitions?.[number] ?? null);
   const epoch = useLiveStore((live) => live.epoch);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(enabled && number > 0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -20,14 +21,16 @@ export const useIssueDefinition = (projectId: string, number: number, enabled = 
   }, [projectId, number]);
 
   useEffect(() => {
-    if (!enabled || !number) return undefined;
+    if (!enabled || !number) { setLoading(false); return undefined; }
     let active = true;
+    setLoading(true);
     fetchIssueDefinition(projectId, number).then((value) => {
       if (active) {
         useLiveStore.getState().adoptIssueDefinition(projectId, number, value);
         setLoadError(null);
       }
-    }).catch((failure: Error) => { if (active) setLoadError(failure.message); });
+    }).catch((failure: Error) => { if (active) setLoadError(failure.message); })
+      .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [projectId, number, enabled, epoch]);
 
@@ -53,6 +56,8 @@ export const useIssueDefinition = (projectId: string, number: number, enabled = 
   return {
     definition,
     busy,
+    /** The full definition is being read; until then the cached one may be stale. */
+    loading,
     loadError,
     actionError,
     error: actionError ?? loadError,

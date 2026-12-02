@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { WorkTask } from '../src/features/work/types/WorkTask';
-import { canRestartTaskClean, cleanRestartWarning } from '../src/features/work/lib/cleanRestart';
+import { canRestartTaskClean, cleanRestartCopy, cleanRestartWarning } from '../src/features/work/lib/cleanRestart';
 
 const task = (overrides: Partial<WorkTask> = {}) => ({
   status: 'attention', sessionId: null, report: 'Recovery unavailable',
@@ -31,4 +31,11 @@ describe('clean restart eligibility', () => {
 
 test('confirmation warning is the required exact text', () => {
   expect(cleanRestartWarning).toBe('El estado guardado de esta tarea no puede recuperarse. Reiniciarla desde cero descartará cualquier cambio no integrado de la sesión anterior. Esta acción no puede recuperar ese trabajo.');
+});
+
+test('every clean-restart string follows the UI language', () => {
+  expect(cleanRestartCopy(true).warning).toBe(cleanRestartWarning);
+  expect(cleanRestartCopy(true).success).toBe('Tarea reiniciada desde cero.');
+  expect(cleanRestartCopy(false).success).toBe('Task restarted from a clean workspace.');
+  expect(cleanRestartCopy(false).warning).not.toBe(cleanRestartWarning);
 });

@@ -1,13 +1,15 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, ChevronRight, CircleDot, ExternalLink, KeyRound, Network, RefreshCw, Settings2, Trash2 } from 'lucide-react';
+import { CheckCircle2, ChevronRight, CircleDot, ExternalLink, KeyRound, Network, RefreshCw, RotateCcw, Settings2, Trash2 } from 'lucide-react';
 import { projectPath } from '@/app/paths';
 import type { AgentConnection } from '@/features/agents/types/AgentConnection';
 import {
-  createFollowUpIssue, deleteWorkItem, deleteWorkTask, ensureIssueItem, pauseWorkItem, reassignWorkTasks, restartWorkTaskClean, startWorkItem,
+  createFollowUpIssue, deleteWorkItem, deleteWorkTask, ensureIssueItem, pauseWorkItem, reassignWorkTasks, restartWorkTaskClean, retryWorkTask, startWorkItem,
   updateWorkIssue, updateWorkItem,
   updateWorkTask,
 } from '@/features/work/api/workApi';
+import { cleanRestartCopy } from '@/features/work/lib/cleanRestart';
+import { canAcceptProposal, isProposalComplete } from '@/features/work/lib/proposalValidity';
 import { TaskEditor } from '@/features/work/components/TaskEditor';
 import { TaskQuickControls } from '@/features/work/components/TaskQuickControls';
 import { CommitLink } from '@/features/work/components/CommitLink';
@@ -27,6 +29,7 @@ import type { WorkItem } from '@/features/work/types/WorkItem';
 import { Badge } from '@/shared/components/Badge';
 import { Button } from '@/shared/components/Button';
 import { Modal } from '@/shared/components/Modal';
+import { useLiveStore } from '@/stores/liveStore';
 import { cn } from '@/shared/utils/cn';
 import { formatRelativeTime } from '@/shared/utils/formatRelativeTime';
 
@@ -71,8 +74,13 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
   const canRequestChange = entry.kind === 'feature' && !!item && (item.status === 'running' || item.status === 'paused');
   const showChangeRequests = canRequestChange || (entry.kind === 'feature' && (item?.changeRequests?.length ?? 0) > 0);
 
+  // Each message belongs to the action that produced it: another task or action drops it.
+  useEffect(() => { setRestartMessage(null); setReassignMessage(null); }, [openTask, item?.id]);
+
   const recalculateAssignments = async () => {
     if (!item) return;
+    setRestartMessage(null);
+    setReassignMessage(null);
     const result = await run(() => reassignWorkTasks(projectId, item.id));
     setConfirmReassign(false);
     if (result) {
@@ -122,7 +130,7 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
           ) : null}
           {entry.issue && item && entry.kind !== 'feature' && hasReassignableTasks ? (
             <Button size="sm" variant="ghost" ariaLabel="Refresh model assignment" disabled={busy}
-              onClick={() => { setReassignMessage(null); setConfirmReassign(true); }}>
+              onClick={() => { setReassignMessage(null); setRestartMessage(null); setConfirmReassign(true); }}>
               <RefreshCw className="size-4" /> <span className="hidden sm:inline">Refresh assignment</span>
             </Button>
           ) : null}
@@ -174,8 +182,13 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
                   {issueDefinition.definition.proposal.feature ? <p>Promotes to feature: {issueDefinition.definition.proposal.feature.title}</p> : null}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {issueDefinition.definition.state !== 'DEFINED' ? <Button size="sm" variant="brand" disabled={issueDefinition.busy || !issueDefinition.definition.proposal}
-                    onClick={() => { void issueDefinition.accept(issueDefinition.definition!.proposal!.proposalId); }}>Accept proposal</Button> : null}
+                  {issueDefinition.definition.state !== 'DEFINED' ? <Button size="sm" variant="brand" disabled={issueDefinition.busy || !canAcceptProposal(issueDefinition.definition)}
+                    onClick={() => {
+                      const current = issueDefinition.definition;
+                      if (canAcceptProposal(current)) void issueDefinition.accept(current!.proposal!.proposalId);
+                    }}>Accept proposal</Button> : null}
+                  {issueDefinition.definition.state !== 'DEFINED' && !isProposalComplete(issueDefinition.definition.proposal)
+                    ? <p role="status" className="text-xs text-warning">The proposal is incomplete: it cannot be accepted until the agent fills in every field.</p> : null}
                   {issueDefinition.definition.state === 'DEFINED' ? <Button size="sm" variant="secondary" disabled={issueDefinition.busy}
                     onClick={() => { void issueDefinition.reopen(issueDefinition.definition!.proposal!.proposalId); }}>Reopen definition</Button> : null}
                 </div>
@@ -288,7 +301,13 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
                       {findings.length > 0 ? (
                         <Badge tone="danger">{findings.length} finding{findings.length === 1 ? '' : 's'}</Badge>
                       ) : null}
-                      <TaskQuickControls task={task} connections={connections} editable={taskEditable(task) && !busy}
+                      {task.status === 'attention' && task.sessionId === null ? (
+                        <Button size="sm" variant="secondary" disabled={busy} ariaLabel="Restart this task"
+                          onClick={() => { void run(() => retryWorkTask(projectId, item.id, task.id)); }}>
+                          <RotateCcw className="size-3.5" /> Retry
+                        </Button>
+                      ) : null}
+                      <TaskQuickControls task={task} connections={connections} editable={taskEditable(task)} busy={busy}
                         onUpdate={(update) => { void run(() => updateWorkTask(projectId, item.id, task.id, update)); }} />
                     </div>
                     {open ? (
@@ -297,8 +316,10 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
                           onSave={(update) => run(() => updateWorkTask(projectId, item.id, task.id, update))}
                           onDelete={() => { void run(() => deleteWorkTask(projectId, item.id, task.id)); }}
                           onRestartClean={async () => {
+                            setReassignMessage(null);
+                            setRestartMessage(null);
                             const success = Boolean(await run(() => restartWorkTaskClean(projectId, item.id, task.id)));
-                            if (success) setRestartMessage('Tarea reiniciada desde cero.');
+                            if (success) setRestartMessage(cleanRestartCopy().success);
                             return success;
                           }}
                           onCreateFollowUp={async (kind) =>
@@ -339,7 +360,7 @@ export const WorkItemDialog = ({ projectId, repository, entry, features, connect
                 <span className="text-sm text-ink-muted">Remove this feature and its tasks?</span>
                 <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>Keep</Button>
                 <Button size="sm" variant="danger" disabled={busy} onClick={() => {
-                  void run(async () => { await deleteWorkItem(projectId, item.id); onClose(); work.reload(); });
+                  void run(async () => { await deleteWorkItem(projectId, item.id); useLiveStore.getState().removeWorkItem(projectId, item.id); onClose(); });
                 }}>Remove</Button>
               </span>
             ) : (

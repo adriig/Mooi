@@ -100,7 +100,7 @@ export const TaskNode = memo(({ data }: NodeProps<TaskFlowNode>) => {
           <span className="line-clamp-1 text-[10.5px] text-danger">Fixes: {findingTitle}</span>
         ) : null}
       </button>
-      <TaskQuickControls task={task} connections={connections} editable={taskEditable(task) && !busy}
+      <TaskQuickControls task={task} connections={connections} editable={taskEditable(task)} busy={busy}
         onUpdate={(update) => onUpdate(task, update)} className="mt-auto" />
       {task.status === 'attention' && task.sessionId === null ? (
         <div className="flex justify-end" onClick={(event) => event.stopPropagation()}>

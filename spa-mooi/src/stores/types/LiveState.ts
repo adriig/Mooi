@@ -47,6 +47,7 @@ export interface LiveState {
   adoptWorkIssues: (projectId: string, issues: WorkIssue[]) => void;
   /** One item as an answer or an event brought it. */
   adoptWorkItem: (item: WorkItem) => void;
+  removeWorkItem: (projectId: string, itemId: string) => void;
   adoptWorkIssue: (projectId: string, issue: WorkIssue) => void;
   adoptIssueDefinition: (projectId: string, number: number, definition: IssueDefinition) => void;
   adoptWorkSettings: (projectId: string, settings: WorkSettings) => void;

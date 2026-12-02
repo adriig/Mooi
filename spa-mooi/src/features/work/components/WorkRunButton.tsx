@@ -1,4 +1,4 @@
-import { Pause, Play, RotateCcw, Sparkles } from 'lucide-react';
+import { Pause, Play, Sparkles } from 'lucide-react';
 import type { WorkItem } from '@/features/work/types/WorkItem';
 import { Button } from '@/shared/components/Button';
 import type { ButtonSize } from '@/shared/types/ButtonSize';
@@ -13,17 +13,13 @@ interface WorkRunButtonProps {
 
 /**
  * The one control that runs work: Start on a feature, a defect or debt, never on a single task.
- * A running item pauses; one waiting for the player (a task that needs them) starts again to retry.
+ * A running item always pauses, even with a task in attention: retrying that task belongs to the task's own
+ * control (Board node, breakdown row).
  */
 export const WorkRunButton = ({ item, busy, size = 'sm', onStart, onPause }: WorkRunButtonProps) => {
   if (item?.status === 'done') return null;
   if (item?.status === 'running') {
-    const stuck = item.tasks.some((task) => task.status === 'attention' && !task.sessionId);
-    return stuck ? (
-      <Button size={size} variant="secondary" disabled={busy} onClick={onStart}>
-        <RotateCcw className="size-4" /> Retry
-      </Button>
-    ) : (
+    return (
       <Button size={size} variant="secondary" disabled={busy} onClick={onPause}>
         <Pause className="size-4" /> Pause
       </Button>

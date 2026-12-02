@@ -1,5 +1,6 @@
 import { CheckCircle2, MessagesSquare, RotateCcw } from 'lucide-react';
-import type { IssueDefinition, IssueDefinitionProposal } from '@/features/work/api/workApi';
+import type { IssueDefinition } from '@/features/work/api/workApi';
+import { canAcceptProposal } from '@/features/work/lib/proposalValidity';
 import { TASK_CATEGORIES } from '@/features/work/lib/taskCategories';
 import { Badge } from '@/shared/components/Badge';
 import { Button } from '@/shared/components/Button';
@@ -9,6 +10,8 @@ interface Props {
   issueNumber: number;
   definition: IssueDefinition | null;
   busy: boolean;
+  /** The current definition is still being read: nothing can be accepted from a cached copy. */
+  loading?: boolean;
   error: string | null;
   onAccept: (proposalId: string) => void;
   onReopen: (proposalId: string | null) => void;
@@ -21,16 +24,10 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
     <div className="whitespace-pre-line break-words text-sm leading-relaxed text-ink-muted">{children}</div></section>
 );
 
-const complete = (proposal: IssueDefinitionProposal) => Boolean(proposal.title.trim()
-  && (!proposal.valid || (proposal.description.trim() && proposal.acceptance.trim()))
-  && (proposal.breakdown ?? []).every((part) => part.title.trim() && part.description.trim() && part.acceptance.trim())
-  && (!proposal.feature || (proposal.feature.title.trim() && proposal.feature.spec.trim()
-    && (proposal.feature.tasks ?? []).every((task) => task.title.trim() && task.description.trim() && task.acceptance.trim()))));
-
-export const IssueDefinitionProposalDialog = ({ issueNumber, definition, busy, error, onAccept, onReopen, onDefine, onClose }: Props) => {
+export const IssueDefinitionProposalDialog = ({ issueNumber, definition, busy, loading = false, error, onAccept, onReopen, onDefine, onClose }: Props) => {
   const proposal = definition?.proposal ?? null;
   const accepted = Boolean(proposal && definition?.accepted?.proposalId === proposal.proposalId);
-  const canAccept = Boolean(proposal && definition?.state === 'NEW' && !accepted && complete(proposal));
+  const canAccept = canAcceptProposal(definition);
   const category = proposal ? TASK_CATEGORIES[proposal.category] : null;
 
   return <Modal open size="xl" title={`Issue #${issueNumber} definition`}
@@ -39,7 +36,7 @@ export const IssueDefinitionProposalDialog = ({ issueNumber, definition, busy, e
       <Button variant="ghost" onClick={onDefine}><MessagesSquare className="size-4" /> Start a definition session</Button>
       <span className="sm:mr-auto" />
       {(definition?.state === 'DEFINED' || definition?.accepted) ? <Button variant="secondary" disabled={busy || definition?.state !== 'DEFINED'} onClick={() => onReopen(proposal?.proposalId ?? null)}><RotateCcw className="size-4" /> Reopen</Button> : null}
-      <Button variant="brand" disabled={busy || !canAccept} onClick={() => proposal && onAccept(proposal.proposalId)}><CheckCircle2 className="size-4" /> {busy ? 'Working…' : 'Accept'}</Button>
+      <Button variant="brand" disabled={busy || loading || !canAccept} onClick={() => proposal && onAccept(proposal.proposalId)}><CheckCircle2 className="size-4" /> {busy ? 'Working…' : 'Accept'}</Button>
     </div>}>
     <div className="flex flex-col gap-5">
       {error ? <p role="alert" className="rounded-control border border-danger/30 bg-danger-soft px-3 py-2 text-sm text-danger">{error}</p> : null}
@@ -48,7 +45,7 @@ export const IssueDefinitionProposalDialog = ({ issueNumber, definition, busy, e
         {definition?.featureId ? <p>Promoted to feature {definition.featureId}.</p> : null}
         {proposal && !proposal.valid ? <p>This invalid report was closed.</p> : null}
       </div> : null}
-      {!proposal ? <p className="rounded-control border border-dashed border-line px-4 py-8 text-center text-sm text-ink-muted">There is no proposal yet. Start a definition session; its proposal will appear here.</p> : <>
+      {loading ? <p role="status" className="rounded-control border border-dashed border-line px-4 py-8 text-center text-sm text-ink-muted">Loading the current proposal…</p> : !proposal ? <p className="rounded-control border border-dashed border-line px-4 py-8 text-center text-sm text-ink-muted">There is no proposal yet. Start a definition session; its proposal will appear here.</p> : <>
         <div className="flex flex-wrap items-center gap-2"><Badge tone={accepted ? 'success' : 'warning'}>{accepted ? 'Accepted' : 'Awaiting your decision'}</Badge><Badge>{proposal.kind === 'debt' ? 'Improvement' : 'Defect'}</Badge>{category ? <Badge>{category.label}</Badge> : null}</div>
         <Field label="Title">{proposal.title}</Field>
         <Field label="Description">{proposal.description || '—'}</Field>

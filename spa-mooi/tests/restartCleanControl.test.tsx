@@ -13,8 +13,8 @@ Object.assign(globalThis, {
 
 const React = await import('react');
 const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react');
-const { canRestartTaskClean, cleanRestartWarning } = await import('../src/features/work/lib/cleanRestart');
-mock.module('@/features/work/lib/cleanRestart', () => ({ canRestartTaskClean, cleanRestartWarning }));
+const cleanRestart = await import('../src/features/work/lib/cleanRestart');
+mock.module('@/features/work/lib/cleanRestart', () => cleanRestart);
 mock.module('@/shared/components/Button', () => ({
   Button: ({ children, onClick, disabled }: { children: unknown; onClick: () => void; disabled: boolean }) =>
     React.createElement('button', { type: 'button', onClick, disabled }, children),
@@ -36,14 +36,15 @@ describe('RestartCleanControl', () => {
     render(React.createElement(RestartCleanControl, { task: eligibleTask, busy: false, onRestart }));
 
     await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Restart clean' })[0]!); });
-    expect(screen.getByText('El estado guardado de esta tarea no puede recuperarse. Reiniciarla desde cero descartará cualquier cambio no integrado de la sesión anterior. Esta acción no puede recuperar ese trabajo.')).toBeTruthy();
+    expect(screen.getByText(cleanRestart.cleanRestartCopy(false).warning)).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
     expect(onRestart).not.toHaveBeenCalled();
 
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restart clean' })); });
     await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Restart clean' })[1]!); });
     expect(onRestart).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('status').textContent).toContain('Task restarted');
+    // The success message belongs to the caller: the control itself shows none.
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   test('does not render for recoverable evidence', () => {
