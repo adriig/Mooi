@@ -1157,10 +1157,41 @@ public class ProjectWorkFeature {
             if (definitionState(item) != DefinitionState.DEFINED || !executable(item)) {
                 throw conflict("Accept this issue's definition before running its tasks");
             }
+            task = find(all, taskId);
+            if (task.getStatus() == TaskStatus.cancelled) {
+                throw conflict("A cancelled task cannot accept progress");
+            }
+            if (progress.segments() != null && progress.segments() < task.getSegments()) {
+                throw conflict("A stale segment cannot update task progress");
+            }
+            boolean launch = task.getSessionId() == null && progress.sessionId() != null
+                    && (progress.status() == TaskStatus.running || progress.status() == TaskStatus.merging
+                        || progress.status() == TaskStatus.review);
+            if (progress.reportingSessionId() != null) {
+                UUID expected = launch ? progress.sessionId() : task.getSessionId();
+                if (!progress.reportingSessionId().equals(expected)) {
+                    throw conflict("Task progress does not belong to its current session");
+                }
+            }
+            // Legacy callers may launch or repeat an unchanged state, but cannot clear a live
+            // session, replace its report or advance its state without both freshness guards.
+            if (!launch && task.getSessionId() != null
+                    && (progress.reportingSessionId() == null || progress.segments() == null)) {
+                if (progress.status() != task.getStatus()
+                        || !java.util.Objects.equals(progress.sessionId(), task.getSessionId())) {
+                    throw conflict("Session and segment are required to transition a live task");
+                }
+                return runnerItem(item, all);
+            }
+            if (!launch && task.getSessionId() == null && progress.segments() == null) {
+                if (progress.status() != task.getStatus() || progress.sessionId() != null) {
+                    throw conflict("Segment is required to transition task progress");
+                }
+                return runnerItem(item, all);
+            }
             if (item.getStatus() == ItemStatus.done) {
                 return runnerItem(item, all);
             }
-            task = find(all, taskId);
             if (progress.status() == TaskStatus.running && progress.sessionId() == null) {
                 throw conflict("A running task must have a live session");
             }
@@ -1172,6 +1203,10 @@ public class ProjectWorkFeature {
                     || (task.getSessionId() == null && (item.getStatus() != ItemStatus.running
                         || changes.existsByItemIdAndStatus(item.getId(), ChangeStatus.analyzing)))) {
                 return runnerItem(item, all);
+            }
+            if (task.getSessionId() != null && progress.sessionId() != null
+                    && !task.getSessionId().equals(progress.sessionId())) {
+                throw conflict("Task progress cannot replace a live session");
             }
             OffsetDateTime now = OffsetDateTime.now(clock);
             if (progress.status() == TaskStatus.running && task.getStatus() != TaskStatus.running) {
@@ -1194,9 +1229,6 @@ public class ProjectWorkFeature {
                 task.setRecoveryVerdict(null);
             }
             if (progress.segments() != null) {
-                if (progress.segments() < task.getSegments()) {
-                    throw conflict("A stale segment cannot update task progress");
-                }
                 task.setSegments(progress.segments());
                 task.setStalledSegments(progress.stalledSegments() == null ? 0 : progress.stalledSegments());
                 task.setLastSnapshotRevision(progress.lastSnapshotRevision());
@@ -1417,26 +1449,47 @@ public class ProjectWorkFeature {
 
         @Transactional
         public RunnerItem reportDefect(UUID qaTaskId, FixDraft draft) {
-            WorkTask found = tasks.findById(qaTaskId)
+            // Read only the parent id before taking locks. Loading the task entity here could
+            // leave stale session/status data in the persistence context while the item lock waits.
+            UUID itemId = tasks.findItemIdById(qaTaskId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
-            WorkItem item = items.findLockedById(found.getItemId())
+            WorkItem item = items.findLockedById(itemId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
+            WorkTask qa = tasks.findLockedById(qaTaskId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
             List<WorkTask> all = new ArrayList<>(tasks.findByItemId(item.getId()));
-            if (item.getStatus() == ItemStatus.done) {
-                return runnerItem(item, all);
-            }
-            WorkTask qa = find(all, qaTaskId);
             if (qa.getQaOfId() == null) {
                 throw badRequest("Only a QA task reports defects");
             }
             String serialized = json.writeValueAsString(draft);
             QaOutcome outcome = draft.outcome() == null ? QaOutcome.defect : draft.outcome();
+            if (draft.reportingSessionId() == null
+                    || (draft.attempts() != null && draft.attempts() != qa.getAttempts())
+                    || (draft.segments() != null && draft.segments() != qa.getSegments())) {
+                throw conflict("QA delivery does not belong to its current session/attempt/segment");
+            }
             String deliveryId = draft.deliveryId() == null
-                    ? UUID.nameUUIDFromBytes((qaTaskId + "|" + outcome + "|" + serialized)
+                    ? UUID.nameUUIDFromBytes((qaTaskId + "|" + draft.reportingSessionId() + "|"
+                            + qa.getAttempts() + "|" + outcome)
                             .getBytes(StandardCharsets.UTF_8)).toString()
                     : draft.deliveryId();
-            if (qaDeliveries.existsByQaTaskIdAndDeliveryId(qaTaskId, deliveryId)) {
+            var previous = qaDeliveries.findByQaTaskIdAndDeliveryId(qaTaskId, deliveryId);
+            if (previous.isPresent()) {
+                // A committed delivery clears the session and leaves running. Its exact origin
+                // can replay the receipt, but a different run cannot reuse that delivery id.
+                Map<String, Object> origin = readQaHandoff(previous.get().getPayload());
+                if (qa.getStatus() == TaskStatus.cancelled || origin == null
+                        || !draft.reportingSessionId().toString().equals(origin.get("reportingSessionId"))
+                        || !java.util.Objects.equals(origin.get("attempts"), draft.attempts())
+                        || !java.util.Objects.equals(origin.get("segments"), draft.segments())
+                        || (qa.getSessionId() != null && !qa.getSessionId().equals(draft.reportingSessionId()))) {
+                    throw conflict("QA delivery was committed by another run");
+                }
                 return runnerItem(item, all);
+            }
+            if (item.getStatus() == ItemStatus.done || qa.getStatus() != TaskStatus.running
+                    || !draft.reportingSessionId().equals(qa.getSessionId())) {
+                throw conflict("Only the active QA session can report a new delivery");
             }
             WorkTask tested = find(all, qa.getQaOfId());
             String summary = draft.summary();
@@ -3350,7 +3403,7 @@ public class ProjectWorkFeature {
 
     public interface WorkQaDeliveryRepository extends JpaRepository<WorkQaDelivery, UUID> {
 
-        boolean existsByQaTaskIdAndDeliveryId(UUID qaTaskId, String deliveryId);
+        Optional<WorkQaDelivery> findByQaTaskIdAndDeliveryId(UUID qaTaskId, String deliveryId);
     }
 
     public interface WorkItemRepository extends JpaRepository<WorkItem, UUID> {
@@ -3406,6 +3459,9 @@ public class ProjectWorkFeature {
     }
 
     public interface WorkTaskRepository extends JpaRepository<WorkTask, UUID> {
+
+        @Query("select task.itemId from WorkTask task where task.id = :id")
+        Optional<UUID> findItemIdById(@Param("id") UUID id);
 
         @Lock(LockModeType.PESSIMISTIC_WRITE)
         @Query("select task from WorkTask task where task.id = :id")
@@ -3668,7 +3724,15 @@ public class ProjectWorkFeature {
                                @Pattern(regexp = "[0-9a-f]{40}") String mergeSha,
                                Map<String, Object> qaHandoff,
                                @Pattern(regexp = "missing|invalid|incomplete|unrestorable") String recoveryState,
-                               Map<String, Object> blockerHandoff) {
+                               Map<String, Object> blockerHandoff, UUID reportingSessionId) {
+
+        public TaskProgress(TaskStatus status, UUID sessionId, int attempts, Integer segments, Integer stalledSegments,
+                            String lastSnapshotRevision, String contextHandoff, String report,
+                            Map<String, Object> qaReport, Assignment assignment, String mergeSha,
+                            Map<String, Object> qaHandoff, String recoveryState, Map<String, Object> blockerHandoff) {
+            this(status, sessionId, attempts, segments, stalledSegments, lastSnapshotRevision, contextHandoff, report,
+                    qaReport, assignment, mergeSha, qaHandoff, recoveryState, blockerHandoff, null);
+        }
 
         public TaskProgress(TaskStatus status, UUID sessionId, int attempts, Integer segments, Integer stalledSegments,
                             String lastSnapshotRevision, String contextHandoff, String report,
@@ -3742,7 +3806,8 @@ public class ProjectWorkFeature {
                            @Size(max = 20_000) String summary,
                            @Size(max = 20) List<@Valid @NotNull FindingDraft> findings,
                            QaBlockerCategory blockerCategory,
-                           @Size(max = 4_000) String blockerCause) {
+                           @Size(max = 4_000) String blockerCause,
+                           UUID reportingSessionId, @Min(0) Integer attempts, @Min(0) Integer segments) {
     }
 
     /**

@@ -204,6 +204,10 @@ async def _restart_clean_task(caller: Caller, project_id: UUID, item_id: UUID, t
             # the same durable runner operation before mic-mooi applies its structured eligibility.
             # No recoveryState: the runner's verdict stays as it was, and the user's intent is not its to set.
             answer = await mooi.report_task(task_id, {
+                **_reporting_identity(task),
+                "stalledSegments": task.get("stalledSegments", 0),
+                "lastSnapshotRevision": task.get("lastSnapshotRevision"),
+                "contextHandoff": task.get("contextHandoff"),
                 "status": "attention", "sessionId": None, "attempts": task["attempts"], "report": task.get("report"),
             })
             _touch(item_id)
@@ -1085,6 +1089,10 @@ async def agent_report_task(session_id: UUID, request: Request, report: TaskRepo
         raise ApiException.bad_request("Provide a summary of the completed work")
     if run.qa and report.outcome != "continue":
         persisted = await mooi.report_task(run.task_id, {
+            **_reporting_identity(run),
+            "stalledSegments": run.stalled_segments,
+            "lastSnapshotRevision": run.last_snapshot_revision,
+            "contextHandoff": run.context_handoff,
             "status": "running",
             "sessionId": str(session_id),
             "attempts": run.attempts,
@@ -1852,7 +1860,8 @@ async def _report(run_or_task: TaskRun | Json, status_: str, *, session_id: UUID
             # Waiting for capacity must also use a non-discarded attempt. The disposition itself
             # stays durable until mic-mooi accepts a running session, not merely queued progress.
             attempts = max(attempts, run_or_task["recoveryDisposition"]["discardedAttempt"] + 1)
-    body = {"status": status_, "sessionId": str(session_id) if session_id else None, "attempts": attempts,
+    body = {**_reporting_identity(run_or_task),
+            "status": status_, "sessionId": str(session_id) if session_id else None, "attempts": attempts,
             "report": report[:50_000] if report else None, "assignment": assignment, "mergeSha": merge_sha,
             "qaHandoff": qa_handoff, "blockerHandoff": blocker}
     if clear_session:
@@ -1865,6 +1874,7 @@ async def _report(run_or_task: TaskRun | Json, status_: str, *, session_id: UUID
         body.update(segments=run_or_task.segments, stalledSegments=run_or_task.stalled_segments,
                     lastSnapshotRevision=run_or_task.last_snapshot_revision, contextHandoff=run_or_task.context_handoff)
     else:
+        body["segments"] = run_or_task.get("segments", 0)
         for key in ("segments", "stalledSegments", "lastSnapshotRevision", "contextHandoff"):
             if key in run_or_task:
                 body[key] = run_or_task[key]
@@ -2122,7 +2132,7 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
                         item = await _report(task, "attention", session_id=None,
                                              report="Its saved QA result is invalid and needs attention")
                     else:
-                        answer = await mooi.report_defect(UUID(task["id"]), _qa_delivery_payload(report))
+                        answer = await mooi.report_defect(UUID(task["id"]), _qa_delivery_payload(report, task))
                         _touch(item_id)
                         item = answer.get("item") or item
                         _publish_item(player_id, item)
@@ -2183,7 +2193,7 @@ async def _advance(entry: Json, session_limits: dict[UUID, int]) -> None:
                 item = await _report(task, "attention", session_id=None,
                                      report="Its saved QA result is invalid and needs attention")
             else:
-                answer = await mooi.report_defect(UUID(task["id"]), _qa_delivery_payload(report))
+                answer = await mooi.report_defect(UUID(task["id"]), _qa_delivery_payload(report, task))
                 _touch(item_id)
                 item = answer.get("item") or item
                 _publish_item(player_id, item)
@@ -3220,11 +3230,20 @@ def _recovered_blocker(recovery: Json) -> Json:
             "obstacles": obstacles}
 
 
-def _qa_delivery_payload(report: TaskReport) -> Json:
+def _reporting_identity(run_or_task: TaskRun | Json) -> Json:
+    """The report's origin is independent of its requested next session (which may be null)."""
+    if isinstance(run_or_task, TaskRun):
+        return {"reportingSessionId": str(run_or_task.session_id), "attempts": run_or_task.attempts,
+                "segments": run_or_task.segments}
+    return {"reportingSessionId": str(run_or_task["sessionId"]) if run_or_task.get("sessionId") else None,
+            "attempts": run_or_task.get("attempts", 0), "segments": run_or_task.get("segments", 0)}
+
+
+def _qa_delivery_payload(report: TaskReport, run_or_task: TaskRun | Json) -> Json:
     """Exclude task-recovery handoff fields from the separate QA delivery contract."""
-    return report.model_dump(exclude_none=True, include={
+    return {**report.model_dump(exclude_none=True, include={
         "outcome", "summary", "title", "deliveryId", "findings", "blockerCategory", "blockerCause",
-    })
+    }), **_reporting_identity(run_or_task)}
 
 
 async def _persist_recovery(run: TaskRun, session: Session, *, report: TaskReport | None = None,
@@ -3367,7 +3386,7 @@ async def _deliver(run: TaskRun, report: TaskReport) -> None:
     async with _lock_for(_item_locks, run.item_id):
         if not _current(run):
             return
-        answer = await mooi.report_defect(run.task_id, _qa_delivery_payload(report))
+        answer = await mooi.report_defect(run.task_id, _qa_delivery_payload(report, run))
         _touch(run.item_id)
         _publish_item(run.player_id, answer.get("item"))
         run.outcome = None
