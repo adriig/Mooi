@@ -50,7 +50,10 @@ export const TodosPage = () => {
   const [composerProject, setComposerProject] = useState<string | null>(null);
 
   const selectedIds = useMemo(() => new Set(projectId ? [projectId] : selection ?? projects.map((project) => project.id)), [projectId, selection, projects]);
-  const visibleProjects = useMemo(() => projects.filter((project) => selectedIds.has(project.id)), [projects, selectedIds]);
+  const visibleProjects = useMemo(() => {
+    const selected = projects.filter((project) => selectedIds.has(project.id));
+    return [...new Map(selected.map((project) => [project.id, project])).values()];
+  }, [projects, selectedIds]);
   const composerId = visibleProjects.find((project) => project.id === composerProject)?.id ?? visibleProjects[0]?.id;
 
   return (

@@ -78,12 +78,13 @@ export const ProjectDefinitionSection = ({ project, connections, reloadConnectio
 
   return (
     <section aria-label={`${project.name} definition`} className="flex flex-col gap-3">
-      {showEmpty ? (
+      {showEmpty && (
         <EmptyState icon={Landmark} title="Define your project first"
           description="This project is new. Define it as a whole with an agent — vision, architecture, decisions and a roadmap — and the factory builds its foundations before the first feature.">
           <Button variant="brand" onClick={defineProject}>Define project</Button>
         </EmptyState>
-      ) : (
+      )}
+      {!showEmpty && (
         <div className="flex flex-col gap-2 rounded-card border border-line bg-surface px-3 py-2.5 sm:flex-row sm:items-center sm:gap-3">
           <span className="flex min-w-0 flex-1 items-center gap-2">
             <Initials value={project.name} size="sm" />
