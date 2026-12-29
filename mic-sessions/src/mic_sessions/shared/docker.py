@@ -152,6 +152,12 @@ class DockerManifest(BaseModel):
     updated_at: AwareDatetime
     cleanup_state: Literal["prepared", "required", "stopped", "failed"] = "prepared"
 
+    def with_changes(self, **changes: object) -> DockerManifest:
+        """Keep transitions ordered even if the host clock moves backwards."""
+        # Use the source revision as the floor. save() still rejects stale timestamps
+        # against the on-disk record and verifies all immutable ownership fields.
+        return self.model_copy(update={**changes, "updated_at": max(self.updated_at, datetime.now(UTC))})
+
     @model_validator(mode="after")
     def validate_record(self) -> DockerManifest:
         if self.project_name != _project_name(self.installation_id, self.session_id):
@@ -289,8 +295,7 @@ class DockerManifests:
             if any(not stat.S_ISREG(path.lstat().st_mode) for path in files):
                 raise DockerManifestError('Invalid deployment cleanup file type')
             # Engine absence is confirmed. Retries no longer need the Compose files.
-            manifest = manifest.model_copy(update={'compose_files': (), 'environment_files': (),
-                                                   'updated_at': datetime.now(UTC)})
+            manifest = manifest.with_changes(compose_files=(), environment_files=())
             self.save(manifest)
             for path in files:
                 if path.name != 'manifest.json':
@@ -691,10 +696,7 @@ class Docker:
                 )
                 if checked.returncode or checked.truncated:
                     raise DockerError("invalid_compose", "Frozen Compose configuration is invalid")
-                updated = previous.model_copy(update={
-                    "compose_files": (name,), "web_service": web_service,
-                    "updated_at": datetime.now(UTC),
-                })
+                updated = previous.with_changes(compose_files=(name,), web_service=web_service)
                 manifests.save(updated)
                 return updated
             except (OSError, ValueError, TypeError, AttributeError, DockerManifestError):
@@ -763,8 +765,7 @@ class Docker:
         name = f'compose-{uuid4().hex}.json'
         manifests._atomic_write(manifests.directory(session_id) / name,
                                 json.dumps(model).encode(), exclusive=True)
-        updated = previous.model_copy(update={'compose_files': (name,), 'web_port': port.container_port,
-                                             'endpoint': None, 'updated_at': datetime.now(UTC)})
+        updated = previous.with_changes(compose_files=(name,), web_port=port.container_port, endpoint=None)
         deadline = deadline if deadline is not None else (
             asyncio.get_running_loop().time() + self.settings.docker_command_timeout_seconds)
         checked = await self._compose(updated, 'config', '--quiet', deadline=deadline)
@@ -864,7 +865,7 @@ class Docker:
                 raise ValueError
         except (TypeError, ValueError, KeyError, AttributeError):
             raise DockerError('startup_failed', 'Docker resources or the preview endpoint do not match the deployment') from None
-        updated = manifest.model_copy(update={'endpoint': endpoint, 'updated_at': datetime.now(UTC)})
+        updated = manifest.with_changes(endpoint=endpoint)
         manifests.save(updated)
         return updated
 
@@ -885,8 +886,7 @@ class Docker:
         self._verify_endpoint_model(self._effective(manifests, manifest), manifest)
         deadline = deadline if deadline is not None else (
             asyncio.get_running_loop().time() + self.settings.deployment_timeout_seconds)
-        manifest = manifest.model_copy(update={'cleanup_state': 'required',
-                                               'updated_at': datetime.now(UTC)})
+        manifest = manifest.with_changes(cleanup_state='required')
         manifests.save(manifest)  # Durable ownership BEFORE the first engine mutation.
         tail = self.settings.deployment_log_tail_lines
         built = await self._compose(manifest, 'build', deadline=deadline,
@@ -1065,8 +1065,7 @@ class Docker:
             if not math.isfinite(deadline):
                 raise ValueError('Docker deadline must be finite')
             end = min(end, deadline)
-        pending = manifest.model_copy(update={'cleanup_state': 'required',
-                                              'updated_at': datetime.now(UTC)})
+        pending = manifest.with_changes(cleanup_state='required')
         manifests.save(pending)
         try:
             if manifest.compose_files:
@@ -1084,11 +1083,9 @@ class Docker:
             if await self._container_ids(manifest, deadline=end):
                 raise DockerError('cleanup_failed', 'Deployment containers remain after stopping')
         except (DockerError, asyncio.CancelledError):
-            manifests.save(pending.model_copy(update={'cleanup_state': 'failed',
-                                                       'updated_at': datetime.now(UTC)}))
+            manifests.save(pending.with_changes(cleanup_state='failed'))
             raise
-        stopped = pending.model_copy(update={'cleanup_state': 'stopped', 'endpoint': None,
-                                              'updated_at': datetime.now(UTC)})
+        stopped = pending.with_changes(cleanup_state='stopped', endpoint=None)
         manifests.save(stopped)
         return stopped
 
@@ -1112,10 +1109,9 @@ class Docker:
                 path.unlink()
         except OSError:
             raise DockerError('cleanup_failed', 'Deployment configuration could not be removed') from None
-        rearmed = manifest.model_copy(update={
-            'cleanup_state': 'prepared', 'compose_files': (), 'web_service': None, 'web_port': None,
-            'endpoint': None,
-            'updated_at': datetime.now(UTC)})
+        rearmed = manifest.with_changes(
+            cleanup_state='prepared', compose_files=(), web_service=None, web_port=None, endpoint=None,
+        )
         manifests.save(rearmed)
         return rearmed
 
@@ -1180,8 +1176,7 @@ class Docker:
             manifests._remove_stopped(session_id)
         except (DockerError, DockerManifestError, asyncio.CancelledError):
             current = manifests.load(session_id)
-            manifests.save(current.model_copy(update={'cleanup_state': 'failed',
-                                                       'updated_at': datetime.now(UTC)}))
+            manifests.save(current.with_changes(cleanup_state='failed'))
             raise
 
     async def _project_resources(
